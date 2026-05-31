@@ -1,0 +1,511 @@
+"use client";
+
+import {
+  BookOpen,
+  ChevronDown,
+  Clock3,
+  FileText,
+  GitBranch,
+  Loader2,
+  MessageSquareText,
+  PanelLeft,
+  PenLine,
+  Plus,
+  Send,
+  Settings,
+  Sparkles,
+  WandSparkles
+} from "lucide-react";
+import { App as AntdAppHook } from "antd";
+import { FormEvent, useMemo, useState } from "react";
+
+type PipelineStep = {
+  key: string;
+  name: string;
+  status: "done" | "skipped";
+  detail: string;
+};
+
+type CharacterAsset = {
+  character_id: string;
+  name: string;
+  role_type: string;
+  appearance: string;
+  state: string;
+};
+
+type LocationAsset = {
+  location_id: string;
+  name: string;
+  visual_anchor: string;
+  mutable_factors: string[];
+};
+
+type DisplayText = {
+  text: string;
+  text_type: "dialogue" | "monologue" | "narration" | "emotion" | "sfx";
+  speaker: string;
+  placement_hint: string;
+};
+
+type PanelUnit = {
+  panel_id: string;
+  scene_id: string;
+  panel_type: string;
+  shot_type: string;
+  plot_content: string;
+  original_text: string;
+  display_texts: DisplayText[];
+  characters: string[];
+  location: string;
+  image_prompt: string;
+  image_url: string;
+};
+
+type ComicPage = {
+  page_id: string;
+  page_size: string;
+  panels: PanelUnit[];
+};
+
+type GenerateResponse = {
+  generated_at: string;
+  title: string;
+  skipped_safety_check: boolean;
+  pipeline: PipelineStep[];
+  cleaned_text: string;
+  resolved_text: string;
+  characters: CharacterAsset[];
+  locations: LocationAsset[];
+  panels: PanelUnit[];
+  pages: ComicPage[];
+};
+
+type Message =
+  | {
+      id: string;
+      role: "user";
+      content: string;
+      createdAt: string;
+    }
+  | {
+      id: string;
+      role: "assistant";
+      content: string;
+      createdAt: string;
+      result: GenerateResponse;
+    };
+
+type ViewKey = "comic" | "nodes";
+
+const historyItems = [
+  { title: "漫画1创作", meta: "当前对话", active: true },
+  { title: "废土旅馆 第1章", meta: "12 张分镜", active: false },
+  { title: "雨夜来信", meta: "8 张分镜", active: false },
+  { title: "角色定妆测试", meta: "3 个角色", active: false }
+];
+
+const navItems = [
+  { label: "连续漫画", icon: BookOpen, view: "comic" },
+  { label: "节点管理", icon: GitBranch, view: "nodes" }
+] satisfies Array<{
+  label: string;
+  icon: typeof BookOpen;
+  view: ViewKey;
+}>;
+
+const sampleText =
+  "夜色压在旧城区的屋檐上。林夏推开咖啡馆的门，看见陆摇坐在靠窗的位置，手边放着一只银色怀表。\n陆摇抬头说：“你终于来了。”\n窗外忽然响起砰的一声，街灯接连熄灭。林夏握紧门把，发现怀表的指针正在倒转。";
+
+const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000";
+
+function formatTime() {
+  return new Intl.DateTimeFormat("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit"
+  }).format(new Date());
+}
+
+function truncate(text: string, max = 96) {
+  if (text.length <= max) {
+    return text;
+  }
+  return `${text.slice(0, max)}...`;
+}
+
+export default function Home() {
+  const { message: antdMessage } = AntdAppHook.useApp();
+  const [input, setInput] = useState("");
+  const [style, setStyle] = useState("国漫电影感");
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [error, setError] = useState("");
+  const [activeView, setActiveView] = useState<ViewKey>("comic");
+  const [promptDraft, setPromptDraft] = useState(
+    "小说清洗节点prompt\n- 删除广告、作者有话说、站外链接、章节跳转等无关内容。\n- 保留小说正文，不改写剧情，不新增内容。\n\n角色信息提取prompt\n- 提取真实出现的人物角色。\n- 输出姓名、角色类型、外观锚点、当前状态。\n- 不把群体称呼和无法确认的指代创建为角色。"
+  );
+  const [messages, setMessages] = useState<Message[]>([]);
+
+  const latestResult = useMemo(() => {
+    const found = [...messages].reverse().find((message) => message.role === "assistant");
+    return found?.role === "assistant" ? found.result : null;
+  }, [messages]);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const text = input.trim();
+    if (!text || isGenerating) {
+      return;
+    }
+
+    setError("");
+    setIsGenerating(true);
+    setMessages((current) => [
+      ...current,
+      {
+        id: crypto.randomUUID(),
+        role: "user",
+        content: text,
+        createdAt: formatTime()
+      }
+    ]);
+    setInput("");
+
+    try {
+      const response = await fetch(`${apiBase}/api/generate`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          novel_text: text,
+          style
+        })
+      });
+
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+
+      const result = (await response.json()) as GenerateResponse;
+      setMessages((current) => [
+        ...current,
+        {
+          id: crypto.randomUUID(),
+          role: "assistant",
+          content: `${result.title} 已生成 ${result.panels.length} 个分镜`,
+          createdAt: formatTime(),
+          result
+        }
+      ]);
+      setActiveView("comic");
+    } catch {
+      setError("后端服务未连接或生成失败");
+      antdMessage.error("后端服务未连接或生成失败");
+    } finally {
+      setIsGenerating(false);
+    }
+  }
+
+  return (
+    <main className="flex h-screen overflow-hidden bg-[#ecebe6] text-ink">
+      <aside className="hidden w-[292px] shrink-0 border-r border-line bg-[#f7f7f4] p-4 md:flex md:flex-col">
+        <div className="mb-5 flex items-center gap-3 px-2">
+          <div className="grid h-10 w-10 place-items-center rounded-lg bg-ink text-white">
+            <Sparkles size={20} />
+          </div>
+          <div>
+            <div className="text-base font-semibold">灵漫AI</div>
+            <div className="text-xs text-[#74716a]">Comic Studio</div>
+          </div>
+        </div>
+
+        <button className="mb-4 flex h-11 items-center justify-center gap-2 rounded-lg bg-ink px-4 text-sm font-medium text-white shadow-soft">
+          <Plus size={17} />
+          新建漫画
+        </button>
+
+        <nav className="space-y-1">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeView === item.view;
+            return (
+              <button
+                key={item.label}
+                onClick={() => setActiveView(item.view)}
+                className={`flex h-10 w-full items-center gap-3 rounded-lg px-3 text-sm ${
+                  active ? "bg-white font-medium shadow-sm" : "text-[#625f58] hover:bg-white/70"
+                }`}
+              >
+                <Icon size={17} />
+                {item.label}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="mt-6 flex items-center justify-between px-2 text-xs font-medium uppercase tracking-[0.18em] text-[#8b867a]">
+          <span>历史记录</span>
+          <Clock3 size={14} />
+        </div>
+        <div className="mt-2 space-y-1">
+          {historyItems.map((item) => (
+            <button
+              key={item.title}
+              className={`w-full rounded-lg px-3 py-2 text-left ${
+                item.active ? "bg-white shadow-sm" : "hover:bg-white/70"
+              }`}
+            >
+              <div className="text-sm font-medium">{item.title}</div>
+              <div className="mt-1 text-xs text-[#7b766d]">{item.meta}</div>
+            </button>
+          ))}
+        </div>
+
+        <div className="mt-auto space-y-1 border-t border-line pt-3">
+          <button className="flex h-10 w-full items-center gap-3 rounded-lg px-3 text-sm text-[#625f58] hover:bg-white/70">
+            <Settings size={17} />
+            设置
+          </button>
+          <button className="flex h-10 w-full items-center gap-3 rounded-lg px-3 text-sm text-[#625f58] hover:bg-white/70">
+            <PanelLeft size={17} />
+            收起侧栏
+          </button>
+        </div>
+      </aside>
+
+      <section className="flex min-w-0 flex-1 flex-col">
+        <header className="flex h-16 shrink-0 items-center justify-between border-b border-line bg-[#f7f7f4]/86 px-4 backdrop-blur md:px-6">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <MessageSquareText size={18} />
+              <h1 className="truncate text-base font-semibold">小说转连续漫画</h1>
+            </div>
+            <div className="mt-1 flex items-center gap-2 text-xs text-[#746f66]">
+              <span className="rounded-full border border-line bg-white px-2 py-0.5">810x1074</span>
+              <span className="rounded-full border border-line bg-white px-2 py-0.5">安全检查未接入</span>
+            </div>
+          </div>
+
+          <label className="flex h-10 items-center gap-2 rounded-lg border border-line bg-white px-3 text-sm">
+            <WandSparkles size={16} />
+            <select
+              value={style}
+              onChange={(event) => setStyle(event.target.value)}
+              className="bg-transparent outline-none"
+            >
+              <option>国漫电影感</option>
+              <option>黑白漫画线稿</option>
+              <option>二次元赛璐璐</option>
+              <option>写实真人漫改</option>
+            </select>
+            <ChevronDown size={14} className="text-[#8a857b]" />
+          </label>
+        </header>
+
+        <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-4 py-5 md:px-8">
+          <div className="mx-auto flex min-h-full max-w-6xl flex-col gap-5">
+            <div className="flex-1">
+              {activeView === "comic" ? (
+                <ComicConversation messages={messages} />
+              ) : (
+                <NodeManagementView result={latestResult} promptDraft={promptDraft} setPromptDraft={setPromptDraft} />
+              )}
+            </div>
+
+            <form
+              onSubmit={submit}
+              className="sticky bottom-0 z-10 bg-gradient-to-t from-[#ecebe6] via-[#ecebe6] to-transparent pb-2 pt-5"
+            >
+              <div className="rounded-2xl border border-line bg-white p-2 shadow-soft">
+                <div className="flex h-11 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setInput(sampleText)}
+                    className="grid h-9 w-9 shrink-0 place-items-center rounded-lg text-[#625f58] hover:bg-[#f1eee7]"
+                    title="填入示例文本"
+                  >
+                    <PenLine size={16} />
+                  </button>
+                  <input
+                    value={input}
+                    onChange={(event) => setInput(event.target.value)}
+                    placeholder="粘贴小说正文，按 Enter 生成"
+                    className="min-w-0 flex-1 border-0 bg-transparent px-1 text-sm outline-none placeholder:text-[#aaa59a]"
+                  />
+                  {error ? <span className="hidden text-sm text-[#b42318] sm:inline">{error}</span> : null}
+                  <button
+                    type="submit"
+                    disabled={isGenerating || !input.trim()}
+                    className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-ink text-white disabled:cursor-not-allowed disabled:opacity-45"
+                    title="生成漫画"
+                  >
+                    {isGenerating ? <Loader2 size={17} className="animate-spin" /> : <Send size={17} />}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+    </main>
+  );
+}
+
+function ComicConversation({ messages }: { messages: Message[] }) {
+  const latestAssistant = [...messages].reverse().find((message) => message.role === "assistant");
+
+  if (messages.length === 0) {
+    return (
+      <section className="rounded-xl border border-line bg-[#fbfaf7] p-5 shadow-soft">
+        <div className="mb-4 flex items-center gap-2 text-sm font-medium text-[#5b5750]">
+          <PenLine size={17} />
+          当前画布
+        </div>
+        <div className="mx-auto flex max-w-[430px] flex-col gap-4">
+          {[1, 2, 3, 4].map((item) => (
+            <div key={item} className="comic-frame overflow-hidden rounded-lg border border-line bg-white">
+              <div className="flex h-full flex-col justify-between bg-[linear-gradient(135deg,#f5d37a,#7ca9d8)] p-4 text-white">
+                <div className="text-sm font-semibold">P{String(item).padStart(3, "0")}</div>
+                <div className="rounded-lg bg-black/30 p-3 text-sm">分镜占位</div>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-5">
+      {latestAssistant?.role === "assistant" ? <ComicResult result={latestAssistant.result} /> : null}
+    </div>
+  );
+}
+
+function ComicResult({ result }: { result: GenerateResponse }) {
+  return (
+    <section className="rounded-xl border border-line bg-[#fbfaf7] p-5 shadow-soft">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2 text-sm font-medium text-[#5b5750]">
+          <BookOpen size={17} />
+          连续漫画
+        </div>
+        <div className="flex gap-2 text-xs text-[#746f66]">
+          <span className="rounded-full border border-line bg-white px-3 py-1">{result.panels.length} 分镜</span>
+          <span className="rounded-full border border-line bg-white px-3 py-1">{result.pages.length} 页</span>
+        </div>
+      </div>
+      <div className="mx-auto flex max-w-[430px] flex-col gap-5">
+        {result.panels.map((panel) => (
+          <figure key={panel.panel_id} className="overflow-hidden rounded-lg border border-[#d8d3c8] bg-white">
+            <img src={panel.image_url} alt={panel.panel_id} className="comic-frame w-full object-cover" />
+            <figcaption className="space-y-2 p-3">
+              <div className="flex items-center justify-between gap-2 text-xs text-[#777269]">
+                <span>{panel.panel_id}</span>
+                <span>{panel.shot_type}</span>
+              </div>
+              <p className="text-sm font-medium leading-5">{panel.plot_content}</p>
+              {panel.display_texts.length ? (
+                <div className="rounded-md bg-[#f2efe8] px-2 py-1 text-xs text-[#625f58]">
+                  {truncate(panel.display_texts.map((item) => item.text).join(" / "), 46)}
+                </div>
+              ) : null}
+            </figcaption>
+          </figure>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function Metric({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex items-center justify-between rounded-lg border border-line bg-white px-3 py-3">
+      <span className="text-sm text-[#625f58]">{label}</span>
+      <span className="text-lg font-semibold">{value}</span>
+    </div>
+  );
+}
+
+function NodeManagementView({
+  result,
+  promptDraft,
+  setPromptDraft
+}: {
+  result: GenerateResponse | null;
+  promptDraft: string;
+  setPromptDraft: (value: string) => void;
+}) {
+  const resultRows = result
+    ? [
+        { label: "小说清洗节点处理结果", value: truncate(result.cleaned_text, 120) },
+        { label: "角色信息提取处理结果", value: result.characters.map((character) => character.name).join("、") || "暂无角色" },
+        { label: "角色定妆图生成结果", value: "初版暂未接入定妆图生成，当前使用角色资产占位" },
+        { label: "漫画场景分解结果", value: `${result.pages.length} 页 / ${result.panels.length} 个分镜` },
+        { label: "分镜图片生成结果", value: "已返回可视化占位图和图片 prompt" }
+      ]
+    : [
+        { label: "小说清洗节点处理结果", value: "等待生成" },
+        { label: "角色信息提取处理结果", value: "等待生成" },
+        { label: "角色定妆图生成结果", value: "等待生成" },
+        { label: "漫画场景分解结果", value: "等待生成" },
+        { label: "分镜图片生成结果", value: "等待生成" }
+      ];
+
+  return (
+    <section className="overflow-hidden rounded-xl border border-line bg-[#fbfaf7] shadow-soft">
+      <div className="border-b border-line bg-white px-5 py-4">
+        <div className="flex items-center gap-2 text-sm font-semibold">
+          <GitBranch size={17} />
+          节点管理
+        </div>
+      </div>
+
+      <div className="grid gap-0 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+        <div className="border-b border-line lg:border-b-0 lg:border-r">
+          <div className="bg-[#9fd4dd] px-5 py-3 text-sm font-semibold">小说清洗节点prompt</div>
+          <div className="bg-[#d4f3f8] px-5 py-3 text-sm font-semibold">角色信息提取prompt</div>
+          <div className="bg-[#ffd6d8] p-5">
+            <textarea
+              value={promptDraft}
+              onChange={(event) => setPromptDraft(event.target.value)}
+              className="min-h-[300px] w-full resize-none rounded-lg border border-[#e8b7bc] bg-white/55 p-4 text-sm leading-6 outline-none focus:border-[#2563eb]"
+            />
+            <div className="mt-4 rounded-lg bg-white/65 px-4 py-3 text-sm leading-6 text-[#34312e]">
+              这里放所有 prompt，并支持在这里修改。后续接入持久化接口后，保存后的 prompt 会同步更新到后端对应节点。
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 border-t border-line bg-white p-5">
+            <Metric label="角色资产" value={String(result?.characters.length ?? 0)} />
+            <Metric label="地点资产" value={String(result?.locations.length ?? 0)} />
+            <Metric label="分镜数量" value={String(result?.panels.length ?? 0)} />
+            <Metric label="漫画页数" value={String(result?.pages.length ?? 0)} />
+          </div>
+        </div>
+
+        <div>
+          <div className="bg-[#9fd4dd] px-5 py-3 text-sm font-semibold">小说清洗节点处理结果</div>
+          <div className="bg-[#d4f3f8] px-5 py-3 text-sm font-semibold">角色信息提取处理结果</div>
+          <div className="bg-[#8bd7e5] px-5 py-3 text-sm font-semibold">角色定妆图生成结果</div>
+          <div className="bg-[#ffc6ca] p-5">
+            <div className="space-y-3">
+              {resultRows.map((row) => (
+                <div key={row.label} className="rounded-lg bg-white/70 p-3">
+                  <div className="mb-1 flex items-center gap-2 text-sm font-semibold">
+                    <FileText size={15} />
+                    {row.label}
+                  </div>
+                  <div className="text-sm leading-6 text-[#4a4540]">{row.value}</div>
+                </div>
+              ))}
+            </div>
+            <div className="mt-4 rounded-lg bg-white/65 px-4 py-3 text-sm leading-6 text-[#34312e]">
+              这里放所有 AI 节点对应的生成结果，方便追溯效果原因。
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
