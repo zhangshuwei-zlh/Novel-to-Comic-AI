@@ -17,7 +17,7 @@ import {
   WandSparkles
 } from "lucide-react";
 import { App as AntdAppHook } from "antd";
-import { FormEvent, useMemo, useState } from "react";
+import { FormEvent, useEffect, useMemo, useState } from "react";
 
 type PipelineStep = {
   key: string;
@@ -32,6 +32,9 @@ type CharacterAsset = {
   role_type: string;
   appearance: string;
   state: string;
+  reference_image?: string;
+  reference_status?: "pending" | "generated" | "failed" | "skipped";
+  reference_error?: string;
 };
 
 type LocationAsset = {
@@ -39,6 +42,25 @@ type LocationAsset = {
   name: string;
   visual_anchor: string;
   mutable_factors: string[];
+  reference_image?: string;
+  reference_status?: "pending" | "generated" | "failed" | "skipped";
+  reference_error?: string;
+};
+
+type CharacterRef = {
+  character_id: string;
+  state_id: string;
+  name: string;
+  reference_image?: string;
+  action: string;
+  expression: string;
+};
+
+type LocationRef = {
+  location_id: string;
+  state_id: string;
+  name: string;
+  reference_image?: string;
 };
 
 type DisplayText = {
@@ -60,6 +82,53 @@ type PanelUnit = {
   location: string;
   image_prompt: string;
   image_url: string;
+  character_refs?: CharacterRef[];
+  location_ref?: LocationRef | null;
+  image_status?: "pending" | "generated" | "failed" | "skipped";
+  image_error?: string;
+};
+
+type SceneCharacterState = {
+  character_id: string;
+  state_id: string;
+  name: string;
+  appearance: string;
+  clothing: string;
+  hair: string;
+  props: string[];
+  emotion: string;
+  state_note: string;
+  inherited_from: string;
+  reference_image?: string;
+  reference_status?: "pending" | "generated" | "failed" | "skipped";
+  reference_error?: string;
+};
+
+type SceneLocationState = {
+  location_id: string;
+  state_id: string;
+  name: string;
+  visual_anchor: string;
+  time: string;
+  lighting: string;
+  weather: string;
+  state_note: string;
+  inherited_from: string;
+  reference_image?: string;
+  reference_status?: "pending" | "generated" | "failed" | "skipped";
+  reference_error?: string;
+};
+
+type SceneAssetSnapshot = {
+  scene_id: string;
+  character_states: SceneCharacterState[];
+  location_state: SceneLocationState | null;
+};
+
+type SceneUnit = {
+  scene_id: string;
+  scene_text: string;
+  summary: string;
 };
 
 type ComicPage = {
@@ -69,6 +138,7 @@ type ComicPage = {
 };
 
 type GenerateResponse = {
+  request_id: string;
   generated_at: string;
   title: string;
   skipped_safety_check: boolean;
@@ -77,8 +147,22 @@ type GenerateResponse = {
   resolved_text: string;
   characters: CharacterAsset[];
   locations: LocationAsset[];
+  scenes: SceneUnit[];
+  scene_asset_snapshots: SceneAssetSnapshot[];
   panels: PanelUnit[];
   pages: ComicPage[];
+};
+
+type JobProgress = {
+  request_id: string;
+  status: "running" | "done" | "failed";
+  stage_key: string;
+  stage_name: string;
+  detail: string;
+  started_at: string;
+  updated_at: string;
+  finished_at: string | null;
+  elapsed_seconds: number;
 };
 
 type Message =
@@ -117,7 +201,7 @@ const navItems = [
 const sampleText =
   "夜色压在旧城区的屋檐上。林夏推开咖啡馆的门，看见陆摇坐在靠窗的位置，手边放着一只银色怀表。\n陆摇抬头说：“你终于来了。”\n窗外忽然响起砰的一声，街灯接连熄灭。林夏握紧门把，发现怀表的指针正在倒转。";
 
-const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000";
+const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8001";
 
 function formatTime() {
   return new Intl.DateTimeFormat("zh-CN", {
@@ -140,6 +224,8 @@ export default function Home() {
   const [isGenerating, setIsGenerating] = useState(false);
   const [error, setError] = useState("");
   const [activeView, setActiveView] = useState<ViewKey>("comic");
+  const [activeRequestId, setActiveRequestId] = useState("");
+  const [progress, setProgress] = useState<JobProgress | null>(null);
   const [promptDraft, setPromptDraft] = useState(
     "小说清洗节点prompt\n- 删除广告、作者有话说、站外链接、章节跳转等无关内容。\n- 保留小说正文，不改写剧情，不新增内容。\n\n角色信息提取prompt\n- 提取真实出现的人物角色。\n- 输出姓名、角色类型、外观锚点、当前状态。\n- 不把群体称呼和无法确认的指代创建为角色。"
   );
@@ -150,6 +236,79 @@ export default function Home() {
     return found?.role === "assistant" ? found.result : null;
   }, [messages]);
 
+  function upsertAssistantResult(result: GenerateResponse) {
+    setMessages((current) => {
+      const existingIndex = current.findIndex(
+        (message) => message.role === "assistant" && message.result.request_id === result.request_id
+      );
+      const nextAssistant: Message = {
+        id: existingIndex >= 0 ? current[existingIndex].id : crypto.randomUUID(),
+        role: "assistant",
+        content: `${result.title} 已生成 ${result.panels.filter((panel) => panel.image_status === "generated").length}/${result.panels.length} 张图片`,
+        createdAt: existingIndex >= 0 ? current[existingIndex].createdAt : formatTime(),
+        result
+      };
+      if (existingIndex < 0) {
+        return [...current, nextAssistant];
+      }
+      return current.map((message, index) => (index === existingIndex ? nextAssistant : message));
+    });
+  }
+
+  useEffect(() => {
+    if (!isGenerating || !activeRequestId) {
+      return;
+    }
+
+    let cancelled = false;
+
+    async function pollProgress() {
+      try {
+        const response = await fetch(`${apiBase}/api/progress/${activeRequestId}`, {
+          cache: "no-store"
+        });
+        if (!response.ok) {
+          return;
+        }
+        const nextProgress = (await response.json()) as JobProgress;
+        if (!cancelled) {
+          setProgress(nextProgress);
+        }
+      } catch {
+        // Progress polling is best-effort and should not interrupt generation.
+      }
+    }
+
+    async function pollResult() {
+      try {
+        const response = await fetch(`${apiBase}/api/result/${activeRequestId}`, {
+          cache: "no-store"
+        });
+        if (!response.ok) {
+          return;
+        }
+        const nextResult = (await response.json()) as GenerateResponse;
+        if (!cancelled) {
+          upsertAssistantResult(nextResult);
+          setActiveView("comic");
+        }
+      } catch {
+        // Partial result polling starts only after the backend has built the panel structure.
+      }
+    }
+
+    pollProgress();
+    pollResult();
+    const timer = window.setInterval(() => {
+      pollProgress();
+      pollResult();
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeRequestId, isGenerating]);
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const text = input.trim();
@@ -159,6 +318,9 @@ export default function Home() {
 
     setError("");
     setIsGenerating(true);
+    const requestId = crypto.randomUUID();
+    setActiveRequestId(requestId);
+    setProgress(null);
     setMessages((current) => [
       ...current,
       {
@@ -177,6 +339,7 @@ export default function Home() {
           "Content-Type": "application/json"
         },
         body: JSON.stringify({
+          request_id: requestId,
           novel_text: text,
           style
         })
@@ -187,24 +350,23 @@ export default function Home() {
       }
 
       const result = (await response.json()) as GenerateResponse;
-      setMessages((current) => [
-        ...current,
-        {
-          id: crypto.randomUUID(),
-          role: "assistant",
-          content: `${result.title} 已生成 ${result.panels.length} 个分镜`,
-          createdAt: formatTime(),
-          result
-        }
-      ]);
+      upsertAssistantResult(result);
       setActiveView("comic");
     } catch {
       setError("后端服务未连接或生成失败");
       antdMessage.error("后端服务未连接或生成失败");
     } finally {
       setIsGenerating(false);
+      setActiveRequestId("");
     }
   }
+
+  const progressText =
+    isGenerating && progress
+      ? `${progress.stage_name} · ${progress.detail} · ${progress.elapsed_seconds}s`
+      : isGenerating
+        ? "正在连接后端进度..."
+        : "";
 
   return (
     <main className="flex h-screen overflow-hidden bg-[#ecebe6] text-ink">
@@ -332,7 +494,13 @@ export default function Home() {
                     placeholder="粘贴小说正文，按 Enter 生成"
                     className="min-w-0 flex-1 border-0 bg-transparent px-1 text-sm outline-none placeholder:text-[#aaa59a]"
                   />
-                  {error ? <span className="hidden text-sm text-[#b42318] sm:inline">{error}</span> : null}
+                  {progressText ? (
+                    <span className="hidden max-w-[360px] truncate rounded-md bg-[#f2efe8] px-2 py-1 text-xs text-[#625f58] lg:inline" title={progressText}>
+                      {progressText}
+                    </span>
+                  ) : error ? (
+                    <span className="hidden text-sm text-[#b42318] sm:inline">{error}</span>
+                  ) : null}
                   <button
                     type="submit"
                     disabled={isGenerating || !input.trim()}
@@ -396,23 +564,31 @@ function ComicResult({ result }: { result: GenerateResponse }) {
         </div>
       </div>
       <div className="mx-auto flex max-w-[430px] flex-col gap-5">
-        {result.panels.map((panel) => (
-          <figure key={panel.panel_id} className="overflow-hidden rounded-lg border border-[#d8d3c8] bg-white">
-            <img src={panel.image_url} alt={panel.panel_id} className="comic-frame w-full object-cover" />
-            <figcaption className="space-y-2 p-3">
-              <div className="flex items-center justify-between gap-2 text-xs text-[#777269]">
-                <span>{panel.panel_id}</span>
-                <span>{panel.shot_type}</span>
-              </div>
-              <p className="text-sm font-medium leading-5">{panel.plot_content}</p>
-              {panel.display_texts.length ? (
-                <div className="rounded-md bg-[#f2efe8] px-2 py-1 text-xs text-[#625f58]">
-                  {truncate(panel.display_texts.map((item) => item.text).join(" / "), 46)}
+        {result.panels.map((panel) => {
+          const imageFailed = panel.image_status === "failed" || panel.image_status === "skipped";
+          return (
+            <figure key={panel.panel_id} className="overflow-hidden rounded-lg border border-[#d8d3c8] bg-white">
+              <img src={panel.image_url} alt={panel.panel_id} className="comic-frame w-full object-cover" />
+              <figcaption className="space-y-2 p-3">
+                <div className="flex items-center justify-between gap-2 text-xs text-[#777269]">
+                  <span>{panel.panel_id}</span>
+                  <span>{panel.shot_type}</span>
                 </div>
-              ) : null}
-            </figcaption>
-          </figure>
-        ))}
+                {imageFailed ? (
+                  <div className="rounded-md border border-[#f3c3bd] bg-[#fff1ef] px-2 py-1 text-xs leading-5 text-[#9f2f24]">
+                    图片未生成：{truncate(panel.image_error || "图片接口未返回结果，当前保留占位图", 70)}
+                  </div>
+                ) : null}
+                <p className="text-sm font-medium leading-5">{panel.plot_content}</p>
+                {panel.display_texts.length ? (
+                  <div className="rounded-md bg-[#f2efe8] px-2 py-1 text-xs text-[#625f58]">
+                    {truncate(panel.display_texts.map((item) => item.text).join(" / "), 46)}
+                  </div>
+                ) : null}
+              </figcaption>
+            </figure>
+          );
+        })}
       </div>
     </section>
   );
@@ -436,18 +612,34 @@ function NodeManagementView({
   promptDraft: string;
   setPromptDraft: (value: string) => void;
 }) {
+  const llmStep = result?.pipeline.find((step) => step.key === "llm_pipeline");
+  const imageStep = result?.pipeline.find((step) => step.key === "image_generation");
+  const imageFailures = result?.panels.filter((panel) => panel.image_status === "failed") ?? [];
+  const generatedReferences =
+    (result?.characters.filter((asset) => asset.reference_status === "generated").length ?? 0) +
+    (result?.locations.filter((asset) => asset.reference_status === "generated").length ?? 0);
+  const imageGenerationDetail = imageStep?.detail ?? "已返回可视化占位图和图片 prompt";
+  const imageGenerationValue = imageFailures.length
+    ? `${imageGenerationDetail}；失败分镜：${imageFailures
+        .map((panel) => `${panel.panel_id} ${truncate(panel.image_error || "未知错误", 42)}`)
+        .join("；")}`
+    : imageGenerationDetail;
   const resultRows = result
     ? [
+        { label: "LLM结构化解析结果", value: llmStep?.detail ?? "已生成结构化节点" },
         { label: "小说清洗节点处理结果", value: truncate(result.cleaned_text, 120) },
         { label: "角色信息提取处理结果", value: result.characters.map((character) => character.name).join("、") || "暂无角色" },
-        { label: "角色定妆图生成结果", value: "初版暂未接入定妆图生成，当前使用角色资产占位" },
+        { label: "按需参考图生成结果", value: `${generatedReferences} 张参考图` },
+        { label: "场景资产快照结果", value: `${result.scene_asset_snapshots.length} 个场景快照` },
         { label: "漫画场景分解结果", value: `${result.pages.length} 页 / ${result.panels.length} 个分镜` },
-        { label: "分镜图片生成结果", value: "已返回可视化占位图和图片 prompt" }
+        { label: "分镜图片生成结果", value: imageGenerationValue }
       ]
     : [
+        { label: "LLM结构化解析结果", value: "等待生成" },
         { label: "小说清洗节点处理结果", value: "等待生成" },
         { label: "角色信息提取处理结果", value: "等待生成" },
-        { label: "角色定妆图生成结果", value: "等待生成" },
+        { label: "按需参考图生成结果", value: "等待生成" },
+        { label: "场景资产快照结果", value: "等待生成" },
         { label: "漫画场景分解结果", value: "等待生成" },
         { label: "分镜图片生成结果", value: "等待生成" }
       ];
@@ -479,8 +671,8 @@ function NodeManagementView({
           <div className="grid grid-cols-2 gap-3 border-t border-line bg-white p-5">
             <Metric label="角色资产" value={String(result?.characters.length ?? 0)} />
             <Metric label="地点资产" value={String(result?.locations.length ?? 0)} />
+            <Metric label="场景快照" value={String(result?.scene_asset_snapshots.length ?? 0)} />
             <Metric label="分镜数量" value={String(result?.panels.length ?? 0)} />
-            <Metric label="漫画页数" value={String(result?.pages.length ?? 0)} />
           </div>
         </div>
 
