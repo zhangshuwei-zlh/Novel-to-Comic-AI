@@ -8,12 +8,14 @@ import {
   GitBranch,
   Loader2,
   MessageSquareText,
+  MoreHorizontal,
   PanelLeft,
   PenLine,
   Plus,
   Send,
   Settings,
   Sparkles,
+  Trash2,
   WandSparkles
 } from "lucide-react";
 import { App as AntdAppHook } from "antd";
@@ -153,6 +155,16 @@ type GenerateResponse = {
   pages: ComicPage[];
 };
 
+type ResultSummary = {
+  request_id: string;
+  generated_at: string;
+  title: string;
+  panel_count: number;
+  generated_count: number;
+  failed_count: number;
+  skipped_count: number;
+};
+
 type JobProgress = {
   request_id: string;
   status: "running" | "done" | "failed";
@@ -182,13 +194,6 @@ type Message =
 
 type ViewKey = "comic" | "nodes";
 
-const historyItems = [
-  { title: "漫画1创作", meta: "当前对话", active: true },
-  { title: "废土旅馆 第1章", meta: "12 张分镜", active: false },
-  { title: "雨夜来信", meta: "8 张分镜", active: false },
-  { title: "角色定妆测试", meta: "3 个角色", active: false }
-];
-
 const navItems = [
   { label: "连续漫画", icon: BookOpen, view: "comic" },
   { label: "节点管理", icon: GitBranch, view: "nodes" }
@@ -217,6 +222,30 @@ function truncate(text: string, max = 96) {
   return `${text.slice(0, max)}...`;
 }
 
+function resultToSummary(result: GenerateResponse): ResultSummary {
+  return {
+    request_id: result.request_id,
+    generated_at: result.generated_at,
+    title: result.title,
+    panel_count: result.panels.length,
+    generated_count: result.panels.filter((panel) => panel.image_status === "generated").length,
+    failed_count: result.panels.filter((panel) => panel.image_status === "failed").length,
+    skipped_count: result.panels.filter((panel) => panel.image_status === "skipped").length
+  };
+}
+
+function historyMeta(item: ResultSummary) {
+  const failedPart = item.failed_count ? `，失败 ${item.failed_count}` : "";
+  return `${item.generated_count}/${item.panel_count} 张已生成${failedPart}`;
+}
+
+function mediaUrl(url: string) {
+  if (url.startsWith("/api/")) {
+    return `${apiBase}${url}`;
+  }
+  return url;
+}
+
 export default function Home() {
   const { message: antdMessage } = AntdAppHook.useApp();
   const [input, setInput] = useState("");
@@ -230,6 +259,8 @@ export default function Home() {
     "小说清洗节点prompt\n- 删除广告、作者有话说、站外链接、章节跳转等无关内容。\n- 保留小说正文，不改写剧情，不新增内容。\n\n角色信息提取prompt\n- 提取真实出现的人物角色。\n- 输出姓名、角色类型、外观锚点、当前状态。\n- 不把群体称呼和无法确认的指代创建为角色。"
   );
   const [messages, setMessages] = useState<Message[]>([]);
+  const [resultHistory, setResultHistory] = useState<ResultSummary[]>([]);
+  const [openHistoryMenuId, setOpenHistoryMenuId] = useState("");
 
   const latestResult = useMemo(() => {
     const found = [...messages].reverse().find((message) => message.role === "assistant");
@@ -237,6 +268,11 @@ export default function Home() {
   }, [messages]);
 
   function upsertAssistantResult(result: GenerateResponse) {
+    setResultHistory((current) => {
+      const nextSummary = resultToSummary(result);
+      const withoutCurrent = current.filter((item) => item.request_id !== result.request_id);
+      return [nextSummary, ...withoutCurrent].slice(0, 30);
+    });
     setMessages((current) => {
       const existingIndex = current.findIndex(
         (message) => message.role === "assistant" && message.result.request_id === result.request_id
@@ -254,6 +290,110 @@ export default function Home() {
       return current.map((message, index) => (index === existingIndex ? nextAssistant : message));
     });
   }
+
+  async function openSavedResult(requestId: string) {
+    try {
+      const response = await fetch(`${apiBase}/api/result/${requestId}`, {
+        cache: "no-store"
+      });
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const result = (await response.json()) as GenerateResponse;
+      upsertAssistantResult(result);
+      setActiveView("comic");
+    } catch {
+      antdMessage.error("历史结果读取失败");
+    }
+  }
+
+  async function deleteSavedResult(requestId: string) {
+    try {
+      const response = await fetch(`${apiBase}/api/result/${requestId}`, {
+        method: "DELETE"
+      });
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      setResultHistory((current) => current.filter((item) => item.request_id !== requestId));
+      setMessages((current) =>
+        current.filter((message) => message.role !== "assistant" || message.result.request_id !== requestId)
+      );
+      if (activeRequestId === requestId) {
+        setActiveRequestId("");
+        setIsGenerating(false);
+        setProgress(null);
+      }
+      setOpenHistoryMenuId("");
+      antdMessage.success("历史记录已删除");
+    } catch {
+      antdMessage.error("历史记录删除失败");
+    }
+  }
+
+  function startNewComic() {
+    setMessages([]);
+    setInput("");
+    setError("");
+    setProgress(null);
+    setActiveRequestId("");
+    setIsGenerating(false);
+    setOpenHistoryMenuId("");
+    setActiveView("comic");
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadHistory() {
+      try {
+        const response = await fetch(`${apiBase}/api/results`, {
+          cache: "no-store"
+        });
+        if (!response.ok) {
+          return;
+        }
+        const history = (await response.json()) as ResultSummary[];
+        if (cancelled) {
+          return;
+        }
+        setResultHistory(history);
+        if (!history.length) {
+          return;
+        }
+
+        const latest = history[0];
+        const resultResponse = await fetch(`${apiBase}/api/result/${latest.request_id}`, {
+          cache: "no-store"
+        });
+        if (!resultResponse.ok || cancelled) {
+          return;
+        }
+        const result = (await resultResponse.json()) as GenerateResponse;
+        upsertAssistantResult(result);
+
+        const progressResponse = await fetch(`${apiBase}/api/progress/${latest.request_id}`, {
+          cache: "no-store"
+        });
+        if (!progressResponse.ok || cancelled) {
+          return;
+        }
+        const latestProgress = (await progressResponse.json()) as JobProgress;
+        setProgress(latestProgress);
+        if (latestProgress.status === "running") {
+          setActiveRequestId(latest.request_id);
+          setIsGenerating(true);
+        }
+      } catch {
+        // 历史记录是增强能力，读取失败不影响当前生成。
+      }
+    }
+
+    loadHistory();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isGenerating || !activeRequestId) {
@@ -381,7 +521,11 @@ export default function Home() {
           </div>
         </div>
 
-        <button className="mb-4 flex h-11 items-center justify-center gap-2 rounded-lg bg-ink px-4 text-sm font-medium text-white shadow-soft">
+        <button
+          type="button"
+          onClick={startNewComic}
+          className="mb-4 flex h-11 items-center justify-center gap-2 rounded-lg bg-ink px-4 text-sm font-medium text-white shadow-soft"
+        >
           <Plus size={17} />
           新建漫画
         </button>
@@ -410,17 +554,58 @@ export default function Home() {
           <Clock3 size={14} />
         </div>
         <div className="mt-2 space-y-1">
-          {historyItems.map((item) => (
-            <button
-              key={item.title}
-              className={`w-full rounded-lg px-3 py-2 text-left ${
-                item.active ? "bg-white shadow-sm" : "hover:bg-white/70"
-              }`}
-            >
-              <div className="text-sm font-medium">{item.title}</div>
-              <div className="mt-1 text-xs text-[#7b766d]">{item.meta}</div>
-            </button>
-          ))}
+          {resultHistory.length ? (
+            resultHistory.map((item) => {
+              const active = latestResult?.request_id === item.request_id;
+              return (
+                <div
+                  key={item.request_id}
+                  className={`group relative flex w-full items-start gap-2 rounded-lg px-3 py-2 text-left ${
+                    active ? "bg-white shadow-sm" : "hover:bg-white/70"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => openSavedResult(item.request_id)}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <div className="truncate text-sm font-medium">{item.title}</div>
+                    <div className="mt-1 text-xs text-[#7b766d]">{historyMeta(item)}</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setOpenHistoryMenuId((current) => (current === item.request_id ? "" : item.request_id));
+                    }}
+                    className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-[#625f58] opacity-70 hover:bg-[#f1eee7] hover:opacity-100 group-hover:opacity-100"
+                    title="历史记录操作"
+                  >
+                    <MoreHorizontal size={16} />
+                  </button>
+                  {openHistoryMenuId === item.request_id ? (
+                    <div className="absolute right-2 top-9 z-20 w-28 rounded-lg border border-line bg-white p-1 shadow-soft">
+                      <button
+                        type="button"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          deleteSavedResult(item.request_id);
+                        }}
+                        className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-sm text-[#b42318] hover:bg-[#fff1ef]"
+                      >
+                        <Trash2 size={15} />
+                        删除
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })
+          ) : (
+            <div className="rounded-lg px-3 py-2 text-xs leading-5 text-[#7b766d]">
+              暂无真实生成记录
+            </div>
+          )}
         </div>
 
         <div className="mt-auto space-y-1 border-t border-line pt-3">
@@ -522,22 +707,15 @@ export default function Home() {
 function ComicConversation({ messages }: { messages: Message[] }) {
   const latestAssistant = [...messages].reverse().find((message) => message.role === "assistant");
 
-  if (messages.length === 0) {
+  if (!latestAssistant) {
     return (
       <section className="rounded-xl border border-line bg-[#fbfaf7] p-5 shadow-soft">
-        <div className="mb-4 flex items-center gap-2 text-sm font-medium text-[#5b5750]">
+        <div className="flex items-center gap-2 text-sm font-medium text-[#5b5750]">
           <PenLine size={17} />
-          当前画布
+          当前没有真实漫画结果
         </div>
-        <div className="mx-auto flex max-w-[430px] flex-col gap-4">
-          {[1, 2, 3, 4].map((item) => (
-            <div key={item} className="comic-frame overflow-hidden rounded-lg border border-line bg-white">
-              <div className="flex h-full flex-col justify-between bg-[linear-gradient(135deg,#f5d37a,#7ca9d8)] p-4 text-white">
-                <div className="text-sm font-semibold">P{String(item).padStart(3, "0")}</div>
-                <div className="rounded-lg bg-black/30 p-3 text-sm">分镜占位</div>
-              </div>
-            </div>
-          ))}
+        <div className="mt-3 rounded-lg border border-dashed border-[#d8d3c8] bg-white px-4 py-8 text-sm text-[#746f66]">
+          粘贴小说正文并生成后，这里只展示真实生成的漫画图片。
         </div>
       </section>
     );
@@ -563,29 +741,17 @@ function ComicResult({ result }: { result: GenerateResponse }) {
           <span className="rounded-full border border-line bg-white px-3 py-1">{result.pages.length} 页</span>
         </div>
       </div>
-      <div className="mx-auto flex max-w-[430px] flex-col gap-5">
+      <div className="mx-auto flex max-w-[430px] flex-col overflow-hidden rounded-lg border border-[#d8d3c8] bg-white">
         {result.panels.map((panel) => {
           const imageFailed = panel.image_status === "failed" || panel.image_status === "skipped";
           return (
-            <figure key={panel.panel_id} className="overflow-hidden rounded-lg border border-[#d8d3c8] bg-white">
-              <img src={panel.image_url} alt={panel.panel_id} className="comic-frame w-full object-cover" />
-              <figcaption className="space-y-2 p-3">
-                <div className="flex items-center justify-between gap-2 text-xs text-[#777269]">
-                  <span>{panel.panel_id}</span>
-                  <span>{panel.shot_type}</span>
-                </div>
+            <figure key={panel.panel_id} className="relative border-b border-[#d8d3c8] last:border-b-0">
+              <img src={mediaUrl(panel.image_url)} alt={panel.panel_id} className="comic-frame w-full object-cover" />
                 {imageFailed ? (
-                  <div className="rounded-md border border-[#f3c3bd] bg-[#fff1ef] px-2 py-1 text-xs leading-5 text-[#9f2f24]">
-                    图片未生成：{truncate(panel.image_error || "图片接口未返回结果，当前保留占位图", 70)}
+                  <div className="absolute left-2 top-2 max-w-[calc(100%-1rem)] rounded-md border border-[#f3c3bd] bg-[#fff1ef]/95 px-2 py-1 text-xs leading-5 text-[#9f2f24] shadow-sm">
+                    {panel.panel_id} 图片未生成：{truncate(panel.image_error || "图片接口未返回结果，当前保留占位图", 70)}
                   </div>
                 ) : null}
-                <p className="text-sm font-medium leading-5">{panel.plot_content}</p>
-                {panel.display_texts.length ? (
-                  <div className="rounded-md bg-[#f2efe8] px-2 py-1 text-xs text-[#625f58]">
-                    {truncate(panel.display_texts.map((item) => item.text).join(" / "), 46)}
-                  </div>
-                ) : null}
-              </figcaption>
             </figure>
           );
         })}

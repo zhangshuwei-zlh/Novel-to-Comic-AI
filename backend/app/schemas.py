@@ -146,6 +146,16 @@ class GenerateResponse(BaseModel):
     pages: list[ComicPage]
 
 
+class ResultSummary(BaseModel):
+    request_id: str
+    generated_at: str
+    title: str
+    panel_count: int
+    generated_count: int
+    failed_count: int
+    skipped_count: int
+
+
 class JobProgress(BaseModel):
     request_id: str
     status: Literal["running", "done", "failed"]

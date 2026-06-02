@@ -15,3 +15,5 @@ __pycache__/
 coverage/
 .pytest_cache/
 tmp/
+data/results/
+data/result_assets/

@@ -15,11 +15,13 @@ from urllib.parse import quote
 import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
 
 from .asset_registry import apply_asset_refs_to_panels, build_scene_asset_snapshots
 from .image_service import ensure_panel_reference_images, generate_panel_image
 from .preprocessing import preprocess_text
+from .result_store import RESULT_ASSETS_DIR, delete_saved_result, list_saved_results, load_result_from_disk, save_result_to_disk
 from .schemas import (
     CharacterAsset,
     ComicPage,
@@ -30,6 +32,7 @@ from .schemas import (
     LocationAsset,
     PanelUnit,
     PipelineStep,
+    ResultSummary,
     SceneAssetSnapshot,
     SceneUnit,
 )
@@ -52,6 +55,10 @@ STAGE_NAMES = {
     "clean_text": "文本清洗",
     "resolve_mentions": "模糊指代处理",
     "llm_pipeline": "LLM结构化解析",
+    "llm_resolve": "LLM指代消解",
+    "llm_assets": "LLM基础资产识别",
+    "llm_scenes": "LLM场景分解",
+    "llm_panels": "LLM分镜拆解",
     "parse_llm_payload": "结构化结果解析",
     "asset_snapshots": "场景资产快照",
     "asset_reference_images": "按需参考图生成",
@@ -63,6 +70,7 @@ STAGE_NAMES = {
 }
 
 app = FastAPI(title="Lingman AI Pipeline", version="0.1.0")
+app.mount("/api/result-assets", StaticFiles(directory=RESULT_ASSETS_DIR, check_dir=False), name="result-assets")
 
 app.add_middleware(
     CORSMiddleware,
@@ -79,7 +87,9 @@ app.add_middleware(
 @dataclass(frozen=True)
 class OpenAISettings:
     api_key: str
+    image_api_keys: tuple[str, ...]
     base_url: str
+    image_base_url: str
     text_model: str
     image_model: str
     text_max_chars: int
@@ -100,6 +110,35 @@ def env_value(*names: str, default: str = "") -> str:
         if value:
             return value.strip()
     return default
+
+
+def env_list(*names: str) -> tuple[str, ...]:
+    raw = env_value(*names)
+    if not raw:
+        return ()
+    parts = re.split(r"[\n,;]+", raw)
+    return tuple(part.strip() for part in parts if part.strip())
+
+
+def env_file_values(name: str) -> list[str]:
+    env_path = ROOT_DIR / ".env"
+    if not env_path.exists():
+        return []
+
+    values: list[str] = []
+    pattern = re.compile(rf"^\s*{re.escape(name)}\s*=\s*(.*)\s*$")
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        match = pattern.match(line)
+        if not match:
+            continue
+        value = match.group(1).strip()
+        if (value.startswith("'") and value.endswith("'")) or (value.startswith('"') and value.endswith('"')):
+            value = value[1:-1]
+        if value:
+            values.append(value)
+    return values
 
 
 def env_int(*names: str, default: int) -> int:
@@ -140,9 +179,41 @@ def normalize_openai_base_url(raw_url: str) -> str:
 
 
 def get_openai_settings() -> OpenAISettings:
+    file_api_keys = env_file_values("API_KEY")
+    file_base_urls = env_file_values("BASE_URL")
+    shared_api_keys = env_list("OPENAI_API_KEYS", "API_KEYS")
+    text_api_key = env_value("OPENAI_API_KEY") or (shared_api_keys[0] if shared_api_keys else "")
+    if not text_api_key and file_api_keys:
+        text_api_key = file_api_keys[0]
+    if not text_api_key:
+        text_api_key = env_value("API_KEY")
+    if not text_api_key and shared_api_keys:
+        text_api_key = shared_api_keys[0]
+    image_api_keys = env_list("OPENAI_IMAGE_API_KEYS", "IMAGE_API_KEYS")
+    single_image_key = env_value("OPENAI_IMAGE_API_KEY", "IMAGE_API_KEY")
+    if not single_image_key and len(file_api_keys) >= 2:
+        single_image_key = file_api_keys[1]
+    if not image_api_keys and single_image_key:
+        image_api_keys = (single_image_key,)
+    if not image_api_keys and shared_api_keys:
+        image_api_keys = shared_api_keys
+    if not image_api_keys and text_api_key:
+        image_api_keys = (text_api_key,)
+    text_base_url = env_value("OPENAI_BASE_URL")
+    if not text_base_url and file_base_urls:
+        text_base_url = file_base_urls[0]
+    if not text_base_url:
+        text_base_url = env_value("BASE_URL", default="https://api.openai.com/v1")
+    image_base_url = env_value("OPENAI_IMAGE_BASE_URL", "IMAGE_BASE_URL")
+    if not image_base_url and len(file_base_urls) >= 2:
+        image_base_url = file_base_urls[1]
+    if not image_base_url:
+        image_base_url = text_base_url
     return OpenAISettings(
-        api_key=env_value("OPENAI_API_KEY", "API_KEY"),
-        base_url=normalize_openai_base_url(env_value("OPENAI_BASE_URL", "BASE_URL", default="https://api.openai.com/v1")),
+        api_key=text_api_key,
+        image_api_keys=image_api_keys,
+        base_url=normalize_openai_base_url(text_base_url),
+        image_base_url=normalize_openai_base_url(image_base_url),
         text_model=env_value("OPENAI_TEXT_MODEL", "LLM_MODEL", default="gpt-5.5"),
         image_model=env_value("OPENAI_IMAGE_MODEL", "IMAGE_MODEL", default="gpt-image-2"),
         text_max_chars=env_int("OPENAI_TEXT_MAX_CHARS", "TEXT_MAX_CHARS", default=3000),
@@ -153,7 +224,7 @@ def get_openai_settings() -> OpenAISettings:
         image_prompt_max_chars=env_int("OPENAI_IMAGE_PROMPT_MAX_CHARS", default=1800),
         image_timeout=env_float("OPENAI_IMAGE_TIMEOUT", default=300),
         image_retries=max(0, env_int("OPENAI_IMAGE_RETRIES", default=2)),
-        text_timeout=env_float("OPENAI_TEXT_TIMEOUT", default=45),
+        text_timeout=env_float("OPENAI_TEXT_TIMEOUT", default=0),
         timeout=env_float("OPENAI_TIMEOUT", default=180),
     )
 
@@ -241,11 +312,26 @@ def get_latest_progress() -> JobProgress | None:
 def set_result(request_id: str, result: GenerateResponse) -> None:
     with RESULT_LOCK:
         RESULT_BY_ID[request_id] = result
+    save_result_to_disk(result)
 
 
 def get_result(request_id: str) -> GenerateResponse | None:
     with RESULT_LOCK:
-        return RESULT_BY_ID.get(request_id)
+        result = RESULT_BY_ID.get(request_id)
+    if result:
+        return result
+    result = load_result_from_disk(request_id)
+    if result:
+        with RESULT_LOCK:
+            RESULT_BY_ID[request_id] = result
+    return result
+
+
+def delete_result(request_id: str) -> bool:
+    with RESULT_LOCK:
+        memory_deleted = RESULT_BY_ID.pop(request_id, None) is not None
+    disk_deleted = delete_saved_result(request_id)
+    return memory_deleted or disk_deleted
 
 
 LOCATION_WORDS = (
@@ -439,6 +525,26 @@ def extract_display_text(sentence: str) -> list[DisplayText]:
     return texts[:3]
 
 
+def select_panel_sentences(sentences: list[str], limit: int = 8) -> list[str]:
+    selected: list[str] = []
+
+    def add(sentence: str) -> None:
+        if sentence and sentence not in selected and len(selected) < limit:
+            selected.append(sentence)
+
+    for sentence in sentences[:2]:
+        add(sentence)
+    for sentence in sentences:
+        if extract_display_text(sentence):
+            add(sentence)
+    for sentence in sentences:
+        if any(word in sentence for word in ["推开", "看见", "发现", "拿出", "递", "冲", "跑", "亮起", "熄灭"]):
+            add(sentence)
+    for sentence in sentences:
+        add(sentence)
+    return selected
+
+
 def svg_data_url(index: int, title: str, style: str, panel_type: str, shot_type: str) -> str:
     colors = [
         ("#f6d365", "#6a5acd"),
@@ -485,7 +591,7 @@ def build_panels(
         sentences = split_sentences(scene.scene_text)
         if not sentences:
             sentences = [scene.scene_text]
-        for sentence in sentences[:5]:
+        for sentence in select_panel_sentences(sentences):
             panel_index = len(panels) + 1
             panel_type, shot_type = classify_panel(sentence)
             visible_characters = [name for name in known_names if name in sentence] or known_names[:1]
@@ -547,11 +653,14 @@ def openai_post_json(
 ) -> dict[str, Any]:
     if not settings.api_key:
         raise RuntimeError("missing api key")
+    effective_timeout = timeout if timeout is not None else settings.timeout
+    if effective_timeout <= 0:
+        effective_timeout = None
 
     try:
         with httpx.Client(
             trust_env=False,
-            timeout=timeout or settings.timeout,
+            timeout=effective_timeout,
             headers=OPENAI_DEFAULT_HEADERS,
         ) as client:
             response = client.post(
@@ -643,7 +752,6 @@ def pipeline_system_prompt() -> str:
 def pipeline_user_prompt(
     request: GenerateRequest,
     cleaned_text: str,
-    resolved_text: str,
     max_scenes: int,
     max_panels: int,
 ) -> str:
@@ -659,20 +767,18 @@ def pipeline_user_prompt(
 - panels: 数组，最多 {max_panels} 个。每项包含 scene_index、panel_type、shot_type、plot_content、original_text、display_texts、characters、location、image_prompt。
 
 display_texts 每项包含 text、text_type、speaker、placement_hint。text_type 只能是 dialogue、monologue、narration、emotion、sfx。
+resolved_text 需要由你根据 cleaned_text 通读全文后完成模糊指代消解，只替换能明确判断的人物指代；对白内容不要改写。
+characters、locations、scenes、panels 都必须基于 resolved_text 生成。
 image_prompt 要适合给图片模型生成竖向连续漫画分镜，强调角色一致性、地点一致性、镜头、动作和画面内容。
 
 清洗后的小说正文：
 {cleaned_text}
-
-已做模糊指代替换的小说正文：
-{resolved_text}
 """.strip()
 
 
 def call_llm_pipeline_payload(
     request: GenerateRequest,
     cleaned_text: str,
-    resolved_text: str,
     request_id: str,
 ) -> tuple[dict[str, Any] | None, Literal["done", "skipped"], str]:
     settings = get_openai_settings()
@@ -682,19 +788,16 @@ def call_llm_pipeline_payload(
 
     system_prompt = pipeline_system_prompt()
     llm_cleaned = cleaned_text
-    llm_resolved = resolved_text
-    if settings.text_max_chars > 0 and len(resolved_text) > settings.text_max_chars:
+    if settings.text_max_chars > 0 and len(cleaned_text) > settings.text_max_chars:
         llm_cleaned = cleaned_text[: settings.text_max_chars]
-        llm_resolved = resolved_text[: settings.text_max_chars]
         set_progress(
             request_id,
             "llm_pipeline",
-            f"测试模式截断 LLM 输入：{len(resolved_text)} 字 -> {len(llm_resolved)} 字",
+            f"测试模式截断 LLM 输入：{len(cleaned_text)} 字 -> {len(llm_cleaned)} 字",
         )
     user_prompt = pipeline_user_prompt(
         request,
         llm_cleaned,
-        llm_resolved,
         max_scenes=settings.pipeline_max_scenes,
         max_panels=settings.pipeline_max_panels,
     )
@@ -729,10 +832,11 @@ def call_llm_pipeline_payload(
     total_attempts = len(attempts)
     for index, (label, path, payload) in enumerate(attempts, start=1):
         try:
+            timeout_text = "不设超时" if settings.text_timeout <= 0 else f"超时 {settings.text_timeout:g}s"
             set_progress(
                 request_id,
                 "llm_pipeline",
-                f"正在调用 {settings.text_model}：{label}（{index}/{total_attempts}，超时 {settings.text_timeout:g}s）",
+                f"正在调用 {settings.text_model}：{label}（{index}/{total_attempts}，{timeout_text}）",
             )
             response = openai_post_json(settings, path, payload, timeout=settings.text_timeout)
             raw_text = extract_response_text(response) if path == "responses" else extract_chat_text(response)
@@ -747,6 +851,274 @@ def call_llm_pipeline_payload(
     reason = short_text(errors[-1] if errors else "unknown error", 120)
     set_progress(request_id, "local_fallback", f"LLM 结构化解析失败，使用本地规则：{reason}")
     return None, "skipped", f"调用 {settings.text_model} 失败，已使用本地规则生成节点：{reason}"
+
+
+def call_llm_node_payload(
+    node_key: str,
+    node_name: str,
+    system_prompt: str,
+    user_prompt: str,
+    request_id: str,
+) -> tuple[dict[str, Any] | None, Literal["done", "skipped"], str]:
+    settings = get_openai_settings()
+    if not settings.api_key:
+        set_progress(request_id, "local_fallback", f"未配置 API key，跳过 {node_name}")
+        return None, "skipped", f"{node_name} 未配置 API key，已使用本地规则"
+
+    timeout_text = "不设超时" if settings.text_timeout <= 0 else f"超时 {settings.text_timeout:g}s"
+    payload = {
+        "model": settings.text_model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "response_format": {"type": "json_object"},
+    }
+    try:
+        set_progress(request_id, node_key, f"正在调用 {settings.text_model}：{node_name}（Chat Completions JSON，{timeout_text}）")
+        response = openai_post_json(settings, "chat/completions", payload, timeout=settings.text_timeout)
+        raw_text = extract_chat_text(response)
+        parsed = parse_json_object(raw_text)
+        set_progress(request_id, node_key, f"{node_name} 完成")
+        return parsed, "done", f"{node_name} 已调用 {settings.text_model} 成功"
+    except (RuntimeError, ValueError, json.JSONDecodeError) as exc:
+        reason = short_text(str(exc), 140)
+        set_progress(request_id, "local_fallback", f"{node_name} 失败，使用本地兜底：{reason}")
+        return None, "skipped", f"{node_name} 失败，已使用本地规则：{reason}"
+
+
+def llm_node_system_prompt(node_name: str) -> str:
+    return (
+        f"你是灵漫AI漫画生成管线的{node_name}。"
+        "只输出严格 JSON，不要 Markdown，不要解释，不要输出无关字段。"
+    )
+
+
+def maybe_truncate_for_llm(text: str, request_id: str, label: str) -> str:
+    settings = get_openai_settings()
+    if settings.text_max_chars > 0 and len(text) > settings.text_max_chars:
+        truncated = text[: settings.text_max_chars]
+        set_progress(request_id, "llm_pipeline", f"{label} 截断 LLM 输入：{len(text)} 字 -> {len(truncated)} 字")
+        return truncated
+    return text
+
+
+def call_llm_resolve_text(cleaned_text: str, local_resolved: str, request_id: str) -> tuple[str, Literal["done", "skipped"], str]:
+    llm_text = maybe_truncate_for_llm(cleaned_text, request_id, "指代消解节点")
+    user_prompt = f"""
+请对下面小说正文做模糊指代消解。
+
+规则：
+- 只替换能明确判断的 他/她/对方/那人/少年/女孩 等指代。
+- 不要改写对白内容，不要新增剧情。
+- 如果无法判断，保留原文。
+- 输出 JSON：{{"resolved_text": "..."}}
+
+小说正文：
+{llm_text}
+""".strip()
+    payload, status, detail = call_llm_node_payload(
+        "llm_resolve",
+        "指代消解节点",
+        llm_node_system_prompt("指代消解节点"),
+        user_prompt,
+        request_id,
+    )
+    if not payload:
+        return local_resolved, status, detail
+    resolved = as_text(payload.get("resolved_text"), local_resolved)
+    return resolved or local_resolved, status, detail
+
+
+def call_llm_assets(
+    resolved_text: str,
+    request_id: str,
+) -> tuple[list[CharacterAsset], list[LocationAsset], Literal["done", "skipped"], str]:
+    llm_text = maybe_truncate_for_llm(resolved_text, request_id, "基础资产节点")
+    user_prompt = f"""
+请从小说正文中识别全章基础资产，只识别真实角色和真实地点。
+
+输出 JSON：
+{{
+  "characters": [
+    {{"name": "角色名", "role_type": "主要角色/剧情角色/配角", "appearance": "稳定外观锚点", "state": "基础状态"}}
+  ],
+  "locations": [
+    {{"name": "地点名", "visual_anchor": "稳定空间和视觉锚点", "mutable_factors": ["时间", "光线", "天气"]}}
+  ]
+}}
+
+规则：
+- 不要把“少年、男人、女孩、一个人、公交、看见公交、站在公交”等短语误当角色，除非原文明示为固定称呼。
+- characters 最多 8 个，locations 最多 6 个。
+- appearance 不明确时写“原文未明确”，不要编造复杂设定。
+
+小说正文：
+{llm_text}
+""".strip()
+    payload, status, detail = call_llm_node_payload(
+        "llm_assets",
+        "基础资产识别节点",
+        llm_node_system_prompt("基础资产识别节点"),
+        user_prompt,
+        request_id,
+    )
+    if not payload:
+        return extract_characters(resolved_text), extract_locations(resolved_text), status, detail
+    characters = coerce_characters(payload.get("characters"), resolved_text)
+    locations = coerce_locations(payload.get("locations"), resolved_text)
+    return characters, locations, status, detail
+
+
+def assets_summary(characters: list[CharacterAsset], locations: list[LocationAsset]) -> str:
+    character_text = "、".join(f"{character.character_id}:{character.name}" for character in characters) or "无"
+    location_text = "、".join(f"{location.location_id}:{location.name}" for location in locations) or "无"
+    return f"角色：{character_text}\n地点：{location_text}"
+
+
+def call_llm_scenes(
+    resolved_text: str,
+    characters: list[CharacterAsset],
+    locations: list[LocationAsset],
+    request_id: str,
+) -> tuple[list[SceneUnit], Literal["done", "skipped"], str]:
+    settings = get_openai_settings()
+    llm_text = maybe_truncate_for_llm(resolved_text, request_id, "场景分解节点")
+    user_prompt = f"""
+请把小说正文拆成剧情场景。
+
+拆分依据：
+- 时间变化
+- 地点变化
+- 人物组合变化
+- 剧情目标变化
+- 情绪冲突变化
+
+输出 JSON：
+{{
+  "scenes": [
+    {{"scene_text": "场景原文", "summary": "场景摘要"}}
+  ]
+}}
+
+规则：
+- 最多 {settings.pipeline_max_scenes} 个场景。
+- scene_text 必须来自原文，不要新增剧情。
+- 不要拆成单句，场景是连续剧情段落。
+
+已识别资产：
+{assets_summary(characters, locations)}
+
+小说正文：
+{llm_text}
+""".strip()
+    payload, status, detail = call_llm_node_payload(
+        "llm_scenes",
+        "场景分解节点",
+        llm_node_system_prompt("场景分解节点"),
+        user_prompt,
+        request_id,
+    )
+    if not payload:
+        return split_scenes(resolved_text), status, detail
+    scenes = coerce_scenes(payload.get("scenes"), resolved_text, max_scenes=settings.pipeline_max_scenes)
+    return scenes, status, detail
+
+
+def scene_snapshot_summary(snapshot: SceneAssetSnapshot | None) -> str:
+    if not snapshot:
+        return "无场景资产快照"
+    character_lines = [
+        f"{state.character_id}/{state.state_id}/{state.name}: 外观={state.appearance}; 服装={state.clothing}; 发型={state.hair}; 道具={'、'.join(state.props) or '无'}"
+        for state in snapshot.character_states
+    ]
+    location_line = "无地点"
+    if snapshot.location_state:
+        location_line = (
+            f"{snapshot.location_state.location_id}/{snapshot.location_state.state_id}/{snapshot.location_state.name}: "
+            f"时间={snapshot.location_state.time}; 光线={snapshot.location_state.lighting}; 天气={snapshot.location_state.weather}"
+        )
+    return "角色状态：\n" + ("\n".join(character_lines) or "无") + "\n地点状态：\n" + location_line
+
+
+def renumber_panels(panels: list[PanelUnit], start_index: int, style: str) -> list[PanelUnit]:
+    for offset, panel in enumerate(panels, start=start_index):
+        panel.panel_id = f"P{offset:03d}"
+        panel.image_url = svg_data_url(offset, panel.original_text, style, panel.panel_type, panel.shot_type)
+    return panels
+
+
+def call_llm_panels_for_scene(
+    scene: SceneUnit,
+    scene_index: int,
+    snapshot: SceneAssetSnapshot | None,
+    characters: list[CharacterAsset],
+    locations: list[LocationAsset],
+    style: str,
+    request_id: str,
+) -> tuple[list[PanelUnit], Literal["done", "skipped"], str]:
+    user_prompt = f"""
+请把当前场景拆成漫画分镜。
+
+输出 JSON：
+{{
+  "panels": [
+    {{
+      "panel_type": "建立镜头/动作推进/对白推进/情绪反应/信息线索",
+      "shot_type": "远景/中景/近景/特写/动态镜头",
+      "plot_content": "这一格画什么",
+      "original_text": "对应原文",
+      "display_texts": [
+        {{"text": "必须画进漫画里的对白/旁白/音效", "text_type": "dialogue", "speaker": "说话人", "placement_hint": "对话气泡"}}
+      ],
+      "characters": ["角色名"],
+      "location": "地点名",
+      "image_prompt": "给图片模型的画面提示词"
+    }}
+  ]
+}}
+
+规则：
+- 当前场景生成 2-4 个分镜。
+- display_texts 只放最终画面必须出现的文字，如对白、旁白、音效。
+- 对白必须进入 display_texts，不要丢失。
+- image_prompt 强调连续漫画、角色一致性、地点一致性、镜头、动作、表情。
+- 不要输出 scene_id/panel_id，后端会补。
+
+风格：{style}
+全章资产：
+{assets_summary(characters, locations)}
+
+当前场景资产快照：
+{scene_snapshot_summary(snapshot)}
+
+当前场景原文：
+{scene.scene_text}
+""".strip()
+    payload, status, detail = call_llm_node_payload(
+        "llm_panels",
+        f"分镜拆解节点 S{scene_index:03d}",
+        llm_node_system_prompt("分镜拆解节点"),
+        user_prompt,
+        request_id,
+    )
+    if not payload:
+        local_panels = build_panels([scene], characters, locations, style)[:4]
+        for panel in local_panels:
+            panel.scene_id = scene.scene_id
+        return local_panels, status, detail
+
+    panels = coerce_panels(
+        payload.get("panels"),
+        [scene],
+        characters,
+        locations,
+        style,
+        max_panels=4,
+    )
+    for panel in panels:
+        panel.scene_id = scene.scene_id
+    return panels[:4], status, detail
 
 
 def as_text(value: Any, fallback: str = "") -> str:
@@ -922,57 +1294,60 @@ def build_pipeline(request: GenerateRequest, request_id: str) -> BuiltPipeline:
     local_cleaned = preprocessed.cleaned_text
     local_resolved = preprocessed.resolved_text
     set_progress(request_id, "clean_text", f"文本清洗完成，正文长度 {len(local_cleaned)} 字")
-    set_progress(
-        request_id,
-        "resolve_mentions",
-        f"模糊指代处理完成，替换 {len(preprocessed.replacements)} 处，未确认 {len(preprocessed.unresolved_mentions)} 处",
-    )
-    payload, llm_status, llm_detail = call_llm_pipeline_payload(request, local_cleaned, local_resolved, request_id)
-    if not payload:
-        set_progress(request_id, "local_fallback", "正在用本地规则提取角色、地点、场景和分镜")
-        resolved = local_resolved
-        characters = extract_characters(resolved)
-        locations = extract_locations(resolved)
-        scenes = split_scenes(resolved)
-        scene_asset_snapshots = build_scene_asset_snapshots(scenes, characters, locations)
-        set_progress(request_id, "asset_snapshots", f"场景资产快照完成：{len(scene_asset_snapshots)} 个场景")
-        panels = build_panels(scenes, characters, locations, request.style)
-        panels = apply_asset_refs_to_panels(panels, scene_asset_snapshots)
-        set_progress(request_id, "local_fallback", f"本地规则生成完成：{len(characters)} 个角色，{len(panels)} 个分镜")
-        return BuiltPipeline(local_cleaned, resolved, characters, locations, scenes, scene_asset_snapshots, panels, llm_status, llm_detail)
+    set_progress(request_id, "llm_pipeline", "文本结构化改为分节点调用：指代消解 -> 基础资产 -> 场景分解 -> 分镜拆解")
 
-    try:
-        set_progress(request_id, "parse_llm_payload", "正在校验并整理 LLM 输出的角色、地点、场景和分镜")
-        cleaned = as_text(payload.get("cleaned_text"), local_cleaned)
-        resolved = as_text(payload.get("resolved_text"), local_resolved)
-        characters = coerce_characters(payload.get("characters"), resolved)
-        locations = coerce_locations(payload.get("locations"), resolved)
-        scenes = coerce_scenes(payload.get("scenes"), resolved, max_scenes=settings.pipeline_max_scenes)
-        scene_asset_snapshots = build_scene_asset_snapshots(scenes, characters, locations)
-        set_progress(request_id, "asset_snapshots", f"场景资产快照完成：{len(scene_asset_snapshots)} 个场景")
-        panels = coerce_panels(
-            payload.get("panels"),
-            scenes,
+    node_details: list[str] = []
+    node_statuses: list[Literal["done", "skipped"]] = []
+
+    resolved, status, detail = call_llm_resolve_text(local_cleaned, local_resolved, request_id)
+    node_statuses.append(status)
+    node_details.append(detail)
+
+    characters, locations, status, detail = call_llm_assets(resolved, request_id)
+    node_statuses.append(status)
+    node_details.append(detail)
+    set_progress(request_id, "llm_assets", f"基础资产完成：{len(characters)} 个角色，{len(locations)} 个地点")
+
+    scenes, status, detail = call_llm_scenes(resolved, characters, locations, request_id)
+    node_statuses.append(status)
+    node_details.append(detail)
+    set_progress(request_id, "llm_scenes", f"场景分解完成：{len(scenes)} 个场景")
+
+    scene_asset_snapshots = build_scene_asset_snapshots(scenes, characters, locations)
+    set_progress(request_id, "asset_snapshots", f"场景资产快照完成：{len(scene_asset_snapshots)} 个场景")
+    snapshots_by_scene = {snapshot.scene_id: snapshot for snapshot in scene_asset_snapshots}
+
+    panels: list[PanelUnit] = []
+    panel_budget = max(1, settings.pipeline_max_panels)
+    for scene_index, scene in enumerate(scenes, start=1):
+        if len(panels) >= panel_budget:
+            break
+        remaining = panel_budget - len(panels)
+        scene_panels, status, detail = call_llm_panels_for_scene(
+            scene,
+            scene_index,
+            snapshots_by_scene.get(scene.scene_id),
             characters,
             locations,
             request.style,
-            max_panels=settings.pipeline_max_panels,
+            request_id,
         )
-        panels = apply_asset_refs_to_panels(panels, scene_asset_snapshots)
-        set_progress(request_id, "parse_llm_payload", f"节点整理完成：{len(characters)} 个角色，{len(scenes)} 个场景，{len(panels)} 个分镜")
-        return BuiltPipeline(cleaned, resolved, characters, locations, scenes, scene_asset_snapshots, panels, llm_status, llm_detail)
-    except Exception as exc:
-        set_progress(request_id, "local_fallback", f"LLM 输出解析异常，正在回退本地规则：{short_text(str(exc), 90)}")
-        resolved = local_resolved
-        characters = extract_characters(resolved)
-        locations = extract_locations(resolved)
-        scenes = split_scenes(resolved)
-        scene_asset_snapshots = build_scene_asset_snapshots(scenes, characters, locations)
-        set_progress(request_id, "asset_snapshots", f"场景资产快照完成：{len(scene_asset_snapshots)} 个场景")
-        panels = build_panels(scenes, characters, locations, request.style)
-        panels = apply_asset_refs_to_panels(panels, scene_asset_snapshots)
-        detail = f"{llm_detail}；解析节点失败，已回退本地规则：{short_text(str(exc), 90)}"
-        return BuiltPipeline(local_cleaned, resolved, characters, locations, scenes, scene_asset_snapshots, panels, "skipped", detail)
+        node_statuses.append(status)
+        node_details.append(detail)
+        panels.extend(scene_panels[:remaining])
+
+    if not panels:
+        set_progress(request_id, "local_fallback", "所有分镜节点都未产出，使用本地分镜兜底")
+        panels = build_panels(scenes, characters, locations, request.style)[:panel_budget]
+
+    panels = renumber_panels(panels, 1, request.style)
+    panels = apply_asset_refs_to_panels(panels, scene_asset_snapshots)
+    set_progress(request_id, "parse_llm_payload", f"分节点整理完成：{len(characters)} 个角色，{len(scenes)} 个场景，{len(panels)} 个分镜")
+
+    llm_status: Literal["done", "skipped"] = "done" if all(item == "done" for item in node_statuses) else "skipped"
+    success_count = sum(1 for item in node_statuses if item == "done")
+    llm_detail = f"分节点 LLM 完成：成功 {success_count}/{len(node_statuses)} 个节点。{short_text('；'.join(node_details), 220)}"
+    return BuiltPipeline(local_cleaned, resolved, characters, locations, scenes, scene_asset_snapshots, panels, llm_status, llm_detail)
 
 
 def apply_generated_images(
@@ -990,14 +1365,14 @@ def apply_generated_images(
         if on_update:
             on_update("skipped", "没有可生成图片的分镜")
         return "skipped", "没有可生成图片的分镜"
-    if not settings.api_key:
-        set_progress(request_id, "image_generation", "未配置 API key，跳过图片生成")
+    if not settings.image_api_keys:
+        set_progress(request_id, "image_generation", "未配置图片 API key，跳过图片生成")
         for panel in panels:
             panel.image_status = "skipped"
-            panel.image_error = "未配置 API key，保留占位图"
+            panel.image_error = "未配置图片 API key，保留占位图"
         if on_update:
-            on_update("skipped", "未配置 API_KEY / OPENAI_API_KEY，当前使用占位图和图片 prompt")
-        return "skipped", "未配置 API_KEY / OPENAI_API_KEY，当前使用占位图和图片 prompt"
+            on_update("skipped", "未配置 OPENAI_IMAGE_API_KEYS / OPENAI_IMAGE_API_KEY，当前使用占位图和图片 prompt")
+        return "skipped", "未配置 OPENAI_IMAGE_API_KEYS / OPENAI_IMAGE_API_KEY，当前使用占位图和图片 prompt"
     if settings.image_max_panels == 0:
         set_progress(request_id, "image_generation", "图片生成数量配置为 0，跳过图片生成")
         for panel in panels:
@@ -1020,7 +1395,7 @@ def apply_generated_images(
     set_progress(
         request_id,
         "image_generation",
-        f"准备调用 {settings.image_model} 生成 {len(target_panels)} 张图片，总分镜 {len(panels)} 个；单张超时 {settings.image_timeout:g}s，失败重试 {settings.image_retries} 次",
+        f"准备调用 {settings.image_model} 生成 {len(target_panels)} 张图片，总分镜 {len(panels)} 个；图片 key {len(settings.image_api_keys)} 个轮换；单张超时 {settings.image_timeout:g}s，失败重试 {settings.image_retries} 次",
     )
     generated = 0
     errors: list[str] = []
@@ -1133,6 +1508,8 @@ def health() -> dict[str, str]:
         "status": "ok",
         "text_model": settings.text_model,
         "image_model": settings.image_model,
+        "text_base_url": settings.base_url,
+        "image_base_url": settings.image_base_url,
         "text_max_chars": str(settings.text_max_chars),
         "pipeline_max_scenes": str(settings.pipeline_max_scenes),
         "pipeline_max_panels": str(settings.pipeline_max_panels),
@@ -1140,8 +1517,9 @@ def health() -> dict[str, str]:
         "image_prompt_max_chars": str(settings.image_prompt_max_chars),
         "image_timeout": str(settings.image_timeout),
         "image_retries": str(settings.image_retries),
-        "text_timeout": str(settings.text_timeout),
+        "text_timeout": "none" if settings.text_timeout <= 0 else str(settings.text_timeout),
         "api_key": "configured" if settings.api_key else "missing",
+        "image_api_keys": str(len(settings.image_api_keys)),
     }
 
 
@@ -1158,12 +1536,25 @@ def progress_by_request(request_id: str) -> JobProgress:
     return progress
 
 
+@app.get("/api/results", response_model=list[ResultSummary])
+def result_history() -> list[ResultSummary]:
+    return list_saved_results()
+
+
 @app.get("/api/result/{request_id}", response_model=GenerateResponse)
 def result_by_request(request_id: str) -> GenerateResponse:
     result = get_result(request_id)
     if not result:
         raise HTTPException(status_code=404, detail="result not found")
     return result
+
+
+@app.delete("/api/result/{request_id}")
+def delete_result_by_request(request_id: str) -> dict[str, bool]:
+    deleted = delete_result(request_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="result not found")
+    return {"deleted": True}
 
 
 @app.post("/api/generate", response_model=GenerateResponse)

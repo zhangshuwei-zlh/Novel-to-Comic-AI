@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import base64
+import html
 import re
+from threading import Lock
 from typing import Any, Callable, Literal
+from urllib.parse import quote
 
 import httpx
 
@@ -10,6 +13,8 @@ from .schemas import CharacterAsset, LocationAsset, PanelUnit, SceneAssetSnapsho
 
 
 ProgressCallback = Callable[[str, str, str], Any]
+IMAGE_KEY_LOCK = Lock()
+IMAGE_KEY_CURSOR = 0
 
 
 def short_text(text: str, max_len: int = 120) -> str:
@@ -41,18 +46,95 @@ def extract_image_url(response: dict[str, Any]) -> str:
     raise RuntimeError("image response missing url or b64_json")
 
 
-def generate_image_from_text(settings: Any, openai_post_json: Callable[..., dict[str, Any]], prompt: str) -> str:
-    response = openai_post_json(
-        settings,
-        "images/generations",
-        {
-            "model": settings.image_model,
-            "prompt": prompt,
-            "size": settings.image_size,
-        },
+def image_api_keys(settings: Any) -> list[str]:
+    keys = list(getattr(settings, "image_api_keys", ()) or ())
+    if not keys and getattr(settings, "api_key", ""):
+        keys = [settings.api_key]
+    return keys
+
+
+def image_key_sequence(settings: Any) -> list[tuple[int, str]]:
+    global IMAGE_KEY_CURSOR
+
+    keys = image_api_keys(settings)
+    if not keys:
+        return []
+    with IMAGE_KEY_LOCK:
+        start = IMAGE_KEY_CURSOR % len(keys)
+        IMAGE_KEY_CURSOR = (IMAGE_KEY_CURSOR + 1) % len(keys)
+    return [((start + offset) % len(keys), keys[(start + offset) % len(keys)]) for offset in range(len(keys))]
+
+
+def image_key_label(index: int) -> str:
+    return f"image-key-{index + 1}"
+
+
+def image_base_url(settings: Any) -> str:
+    return getattr(settings, "image_base_url", "") or settings.base_url
+
+
+def image_json_post_with_key(settings: Any, api_key: str, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    with httpx.Client(
+        trust_env=False,
         timeout=settings.image_timeout,
-    )
-    return extract_image_url(response)
+        headers={"User-Agent": "curl/8.0"},
+    ) as client:
+        response = client.post(
+            f"{image_base_url(settings)}/{path.lstrip('/')}",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+        )
+        response.raise_for_status()
+        return response.json()
+
+
+def image_multipart_post_with_key(
+    settings: Any,
+    api_key: str,
+    path: str,
+    data: dict[str, str],
+    files: list[tuple[str, tuple[str, bytes, str]]],
+) -> dict[str, Any]:
+    with httpx.Client(trust_env=False, timeout=settings.image_timeout, headers={"User-Agent": "curl/8.0"}) as client:
+        response = client.post(
+            f"{image_base_url(settings)}/{path.lstrip('/')}",
+            headers={"Authorization": f"Bearer {api_key}"},
+            data=data,
+            files=files,
+        )
+        response.raise_for_status()
+        return response.json()
+
+
+def format_image_error(exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}: {short_text(exc.response.text, 140)}"
+    if isinstance(exc, httpx.RequestError):
+        return f"network error: {exc}"
+    return str(exc)
+
+
+def generate_image_from_text(settings: Any, openai_post_json: Callable[..., dict[str, Any]], prompt: str) -> str:
+    sequence = image_key_sequence(settings)
+    if not sequence:
+        raise RuntimeError("missing image api key")
+
+    errors: list[str] = []
+    payload = {
+        "model": settings.image_model,
+        "prompt": prompt,
+        "size": settings.image_size,
+    }
+    for index, api_key in sequence:
+        try:
+            response = image_json_post_with_key(settings, api_key, "images/generations", payload)
+            return extract_image_url(response)
+        except (httpx.HTTPStatusError, httpx.RequestError, RuntimeError) as exc:
+            errors.append(f"{image_key_label(index)} {format_image_error(exc)}")
+    raise RuntimeError("；".join(errors) or "image generation failed")
 
 
 def data_url_to_file(data_url: str, filename: str) -> tuple[str, bytes, str]:
@@ -74,24 +156,23 @@ def generate_image_with_references(settings: Any, prompt: str, reference_images:
     if not files:
         raise RuntimeError("no usable reference images")
 
-    try:
-        with httpx.Client(trust_env=False, timeout=settings.image_timeout, headers={"User-Agent": "curl/8.0"}) as client:
-            response = client.post(
-                f"{settings.base_url}/images/edits",
-                headers={"Authorization": f"Bearer {settings.api_key}"},
-                data={
-                    "model": settings.image_model,
-                    "prompt": prompt,
-                    "size": settings.image_size,
-                },
-                files=files,
-            )
-            response.raise_for_status()
-            return extract_image_url(response.json())
-    except httpx.HTTPStatusError as exc:
-        raise RuntimeError(f"HTTP {exc.response.status_code}: {short_text(exc.response.text, 140)}") from exc
-    except httpx.RequestError as exc:
-        raise RuntimeError(f"network error: {exc}") from exc
+    sequence = image_key_sequence(settings)
+    if not sequence:
+        raise RuntimeError("missing image api key")
+
+    errors: list[str] = []
+    data = {
+        "model": settings.image_model,
+        "prompt": prompt,
+        "size": settings.image_size,
+    }
+    for index, api_key in sequence:
+        try:
+            response = image_multipart_post_with_key(settings, api_key, "images/edits", data, files)
+            return extract_image_url(response)
+        except (httpx.HTTPStatusError, httpx.RequestError, RuntimeError) as exc:
+            errors.append(f"{image_key_label(index)} {format_image_error(exc)}")
+    raise RuntimeError("；".join(errors) or "image edit failed")
 
 
 def character_reference_prompt(character: CharacterAsset, style: str) -> str:
@@ -168,7 +249,7 @@ def ensure_panel_reference_images(
     request_id: str,
     set_progress: ProgressCallback,
 ) -> tuple[Literal["done", "skipped"], str]:
-    if not settings.api_key:
+    if not image_api_keys(settings):
         return "skipped", "未配置 API key，跳过当前分镜参考图生成"
 
     generated = 0
@@ -263,6 +344,70 @@ def build_panel_image_prompt(settings: Any, panel: PanelUnit, style: str) -> str
     return prompt
 
 
+def wrap_text(text: str, max_chars: int = 9) -> list[str]:
+    compact = re.sub(r"\s+", "", text)
+    if not compact:
+        return []
+    return [compact[index : index + max_chars] for index in range(0, len(compact), max_chars)][:4]
+
+
+def speech_bubble_svg(item: Any, index: int) -> str:
+    positions = [
+        (450, 86, 290, 150),
+        (34, 792, 270, 132),
+        (266, 604, 330, 136),
+    ]
+    x, y, width, height = positions[index % len(positions)]
+    text = f"{item.speaker}：{item.text}" if item.speaker else item.text
+    lines = wrap_text(text, 9)
+    if not lines:
+        return ""
+    line_height = 30
+    start_y = y + (height - len(lines) * line_height) / 2 + 24
+    text_lines = "\n".join(
+        f'<text x="{x + width / 2}" y="{start_y + line_index * line_height:.0f}" text-anchor="middle" font-size="24" font-weight="700" fill="#111">{html.escape(line)}</text>'
+        for line_index, line in enumerate(lines)
+    )
+    tail_x = x + width * (0.42 if index == 0 else 0.58)
+    tail_y = y + height - 8
+    return f"""
+<g>
+  <ellipse cx="{x + width / 2}" cy="{y + height / 2}" rx="{width / 2}" ry="{height / 2}" fill="#fff" stroke="#1f1f1f" stroke-width="4"/>
+  <path d="M {tail_x:.0f} {tail_y:.0f} L {tail_x + 34:.0f} {tail_y + 78:.0f} L {tail_x + 74:.0f} {tail_y + 12:.0f} Z" fill="#fff" stroke="#1f1f1f" stroke-width="4" stroke-linejoin="round"/>
+  {text_lines}
+</g>"""
+
+
+def sfx_svg(item: Any, index: int) -> str:
+    positions = [(96, 178), (590, 528), (128, 702)]
+    x, y = positions[index % len(positions)]
+    return f"""
+<text x="{x}" y="{y}" font-size="62" font-weight="900" fill="#fff" stroke="#111" stroke-width="5" paint-order="stroke" transform="rotate(-10 {x} {y})">{html.escape(item.text)}</text>"""
+
+
+def compose_panel_with_text(image_url: str, panel: PanelUnit) -> str:
+    if not panel.display_texts:
+        return image_url
+
+    overlays = []
+    for index, item in enumerate(panel.display_texts[:3]):
+        if item.text_type == "sfx":
+            overlays.append(sfx_svg(item, index))
+        else:
+            overlays.append(speech_bubble_svg(item, index))
+
+    overlay_svg = "\n".join(part for part in overlays if part)
+    if not overlay_svg:
+        return image_url
+
+    safe_image = html.escape(image_url, quote=True)
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="810" height="1074" viewBox="0 0 810 1074">
+<image href="{safe_image}" x="0" y="0" width="810" height="1074" preserveAspectRatio="xMidYMid slice"/>
+{overlay_svg}
+</svg>"""
+    return "data:image/svg+xml;charset=utf-8," + quote(svg)
+
+
 def generate_panel_image(
     settings: Any,
     openai_post_json: Callable[..., dict[str, Any]],
@@ -271,9 +416,12 @@ def generate_panel_image(
 ) -> str:
     prompt = build_panel_image_prompt(settings, panel, style)
     references = panel_reference_images(panel)
+    image_url: str
     if references:
         try:
-            return generate_image_with_references(settings, prompt, references)
+            image_url = generate_image_with_references(settings, prompt, references)
         except RuntimeError:
-            return generate_image_from_text(settings, openai_post_json, prompt)
-    return generate_image_from_text(settings, openai_post_json, prompt)
+            image_url = generate_image_from_text(settings, openai_post_json, prompt)
+    else:
+        image_url = generate_image_from_text(settings, openai_post_json, prompt)
+    return compose_panel_with_text(image_url, panel)
