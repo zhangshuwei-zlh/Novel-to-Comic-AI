@@ -24,12 +24,14 @@ from .preprocessing import preprocess_text
 from .result_store import RESULT_ASSETS_DIR, delete_saved_result, list_saved_results, load_result_from_disk, save_result_to_disk
 from .schemas import (
     CharacterAsset,
+    CharacterRef,
     ComicPage,
     DisplayText,
     GenerateRequest,
     GenerateResponse,
     JobProgress,
     LocationAsset,
+    LocationRef,
     PanelUnit,
     PipelineStep,
     ResultSummary,
@@ -347,6 +349,11 @@ LOCATION_WORDS = (
     "森林",
     "宫殿",
     "办公室",
+    "公交站台",
+    "公交站",
+    "便利店",
+    "店里",
+    "收银台",
     "车站",
     "门口",
     "走廊",
@@ -360,10 +367,19 @@ ACTION_WORDS = (
     "喊",
     "看",
     "看着",
+    "抱",
+    "抱着",
+    "盯",
+    "盯着",
     "走",
+    "走去",
     "站",
     "坐",
     "来到",
+    "转头",
+    "下意识",
+    "咬",
+    "嘀咕",
     "笑",
     "皱眉",
     "回头",
@@ -377,7 +393,80 @@ ACTION_WORDS = (
 
 SPEECH_VERBS = ("说", "问", "喊", "低声说", "轻声说", "冷冷说", "笑着说", "皱眉说")
 TEXT_TYPES = {"dialogue", "monologue", "narration", "emotion", "sfx"}
-INVALID_CHARACTER_NAME_PARTS = ("穿着", "外套", "连衣裙", "校服", "衬衫", "长裙", "西装", "风衣", "斗篷", "睡衣")
+SCREEN_SOURCE_WORDS = (
+    "广告屏",
+    "广告牌",
+    "屏幕",
+    "手机",
+    "短信",
+    "消息",
+    "通知",
+    "电量",
+    "系统",
+    "电视",
+    "广播",
+    "招牌",
+    "公告",
+    "弹窗",
+    "显示屏",
+)
+SCREEN_CONTEXT_WORDS = (
+    "手机",
+    "屏幕",
+    "短信",
+    "消息",
+    "通知",
+    "电量",
+    "广告屏",
+    "广告牌",
+    "招牌",
+    "显示屏",
+)
+SFX_WORDS = ("砰", "轰", "啪", "咔哒", "哗啦", "滋", "嗡", "滴", "咚", "咔")
+PROP_CLOSEUP_WORDS = ("怀表", "指针", "手机", "屏幕", "电量", "门把", "钥匙", "信", "字条", "广告屏", "照片")
+ENVIRONMENT_WORDS = ("夜色", "城市", "下起了雨", "雨夜", "街灯", "屋檐", "霓虹", "街道", "窗外", "公交站")
+INVALID_CHARACTER_NAME_PARTS = (
+    "穿着",
+    "外套",
+    "连衣裙",
+    "校服",
+    "衬衫",
+    "长裙",
+    "西装",
+    "风衣",
+    "斗篷",
+    "睡衣",
+    "公交",
+    "公交站",
+    "公交站台",
+    "自己",
+    "他",
+    "她",
+    "一个人",
+    "那行字",
+    "四个字",
+    "比外面",
+    "从不",
+    "小声",
+    "售价",
+    "三枚",
+    "微笑",
+    "越",
+    "看见",
+    "发现",
+    "弹出",
+    "消息",
+    "广告屏",
+    "广告牌",
+    "屏幕",
+    "手机",
+    "电量",
+    "系统",
+    "广播",
+    "招牌",
+    "公告",
+    "显示",
+)
 
 
 def split_sentences(text: str) -> list[str]:
@@ -385,11 +474,16 @@ def split_sentences(text: str) -> list[str]:
     current: list[str] = []
     ending = "。！？!?；;"
     quote_chars = "”\""
+    bracket_depth = 0
     index = 0
     while index < len(text):
         char = text[index]
         current.append(char)
-        if char in ending:
+        if char in "【[":
+            bracket_depth += 1
+        elif char in "】]" and bracket_depth:
+            bracket_depth -= 1
+        if char in ending and bracket_depth == 0:
             if index + 1 < len(text) and text[index + 1] in quote_chars:
                 index += 1
                 current.append(text[index])
@@ -416,7 +510,7 @@ def extract_characters(text: str) -> list[CharacterAsset]:
     pattern = rf"([\u4e00-\u9fff]{{2,4}})(?:{'|'.join(ACTION_WORDS)})"
     for match in re.finditer(pattern, text):
         name = normalize_character_name(match.group(1))
-        if name not in names and not any(word in name for word in LOCATION_WORDS + INVALID_CHARACTER_NAME_PARTS):
+        if name and name not in names and not any(word in name for word in LOCATION_WORDS + INVALID_CHARACTER_NAME_PARTS):
             names.append(name)
     for speaker in re.findall(r"([\u4e00-\u9fff]{2,4})(?:说|问|喊)?[：:「\"]", text):
         normalized = normalize_character_name(speaker)
@@ -437,12 +531,19 @@ def extract_characters(text: str) -> list[CharacterAsset]:
 
 
 def extract_locations(text: str) -> list[LocationAsset]:
-    found: list[str] = []
+    found_with_index: list[tuple[int, str]] = []
     for word in LOCATION_WORDS:
-        if word in text and word not in found:
-            found.append(word)
-    if not found:
-        found = ["未明确地点"]
+        index = text.find(word)
+        if index >= 0 and not any(existing == word for _, existing in found_with_index):
+            found_with_index.append((index, word))
+    found = [word for _, word in sorted(found_with_index, key=lambda item: (item[0], -len(item[1])))]
+    deduped: list[str] = []
+    for word in found:
+        if any(word != existing and word in existing for existing in deduped):
+            continue
+        deduped.append(word)
+    if not deduped:
+        deduped = ["未明确地点"]
     return [
         LocationAsset(
             location_id=f"L{index:03d}",
@@ -450,7 +551,7 @@ def extract_locations(text: str) -> list[LocationAsset]:
             visual_anchor="保持空间布局、主色调和核心道具一致",
             mutable_factors=["时间", "光线", "天气", "镜头角度", "临时道具"],
         )
-        for index, name in enumerate(found[:6], start=1)
+        for index, name in enumerate(deduped[:6], start=1)
     ]
 
 
@@ -480,28 +581,190 @@ def split_scenes(text: str) -> list[SceneUnit]:
 
 
 def classify_panel(sentence: str) -> tuple[str, str]:
+    if any(word in sentence for word in SCREEN_SOURCE_WORDS + SCREEN_CONTEXT_WORDS):
+        return "信息线索", "屏幕特写"
+    if any(word in sentence for word in PROP_CLOSEUP_WORDS):
+        return "信息线索", "道具特写"
     if "“" in sentence or "\"" in sentence or "：" in sentence or ":" in sentence:
         return "对白推进", "中景"
     if any(word in sentence for word in ["砰", "轰", "啪", "冲", "跑", "推开"]):
         return "动作推进", "动态镜头"
     if any(word in sentence for word in ["看见", "发现", "手中", "眼神"]):
         return "信息线索", "特写"
-    if any(word in sentence for word in LOCATION_WORDS):
+    if any(word in sentence for word in LOCATION_WORDS + ENVIRONMENT_WORDS):
         return "环境交代", "远景"
     return "情绪反应", "近景"
 
 
 def normalize_character_name(name: str) -> str:
     normalized = name.strip(" ：:“”\"")
-    for verb in sorted(SPEECH_VERBS + ACTION_WORDS, key=len, reverse=True):
-        if normalized.endswith(verb):
-            normalized = normalized[: -len(verb)]
+    for _ in range(2):
+        for prefix in ("看见", "发现", "看着", "盯着", "望见", "遇见"):
+            if normalized.startswith(prefix) and len(normalized) > len(prefix) + 1:
+                normalized = normalized[len(prefix) :]
+        for verb in sorted(SPEECH_VERBS + ACTION_WORDS, key=len, reverse=True):
+            if normalized.endswith(verb):
+                normalized = normalized[: -len(verb)]
+        normalized = re.sub(r"(了|越|又|也|还|从不|小声)$", "", normalized)
+    return normalized
+
+
+def clean_display_text_value(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    cleaned = cleaned.strip(" “”“\"")
+    cleaned = re.sub(r"^[【\[]\s*", "", cleaned)
+    cleaned = re.sub(r"\s*[】\]]$", "", cleaned)
+    return cleaned.strip()
+
+
+def split_embedded_speaker(text: str) -> tuple[str, str]:
+    cleaned = clean_display_text_value(text)
+    match = re.match(r"^([\u4e00-\u9fffA-Za-z0-9]{1,10})[：:]\s*(.+)$", cleaned)
+    if not match:
+        return "", cleaned
+    speaker = match.group(1).strip()
+    speech = clean_display_text_value(match.group(2))
+    return speaker, speech
+
+
+def ensure_sentence_end(text: str, text_type: str) -> str:
+    if not text or text[-1] in "。！？!?……—":
+        return text
+    if text_type in {"narration", "emotion"}:
+        return text + "。"
+    return text
+
+
+def first_complete_clause(text: str, limit: int, text_type: str) -> str:
+    compact = re.sub(r"\s+", "", text).strip()
+    if len(compact) <= limit:
+        return ensure_sentence_end(compact, text_type)
+
+    sentence_parts = re.split(r"(?<=[。！？!?；;])", compact)
+    for part in sentence_parts:
+        if part and len(part) <= limit:
+            return ensure_sentence_end(part, text_type)
+
+    for separator in ("，", ",", "、", "；", ";"):
+        if separator in compact:
+            head = compact.split(separator, 1)[0]
+            if 4 <= len(head) <= limit:
+                return ensure_sentence_end(head, text_type)
+
+    truncated = compact[:limit].rstrip("，,、；;：:")
+    return ensure_sentence_end(truncated, text_type)
+
+
+def display_text_limit(text_type: str, placement_hint: str) -> int:
+    if text_type == "dialogue":
+        return 14
+    if text_type == "sfx":
+        return 6
+    if "手机" in placement_hint or "消息" in placement_hint:
+        return 24
+    if "屏幕" in placement_hint:
+        return 16
+    if text_type == "narration":
+        return 18
+    return 14
+
+
+def compact_display_text(text: str, text_type: str, placement_hint: str) -> str:
+    return first_complete_clause(clean_display_text_value(text), display_text_limit(text_type, placement_hint), text_type)
+
+
+def text_looks_like_sfx(text: str) -> bool:
+    compact = re.sub(r"\s+", "", text)
+    if any(word in compact for word in SFX_WORDS):
+        return True
+    return bool(re.fullmatch(r"[—\-~…!！]+", compact))
+
+
+def display_source_is_screen(speaker: str, placement_hint: str, text: str, context: str = "") -> bool:
+    source = f"{speaker}{placement_hint}{text}"
+    if any(word in source for word in SCREEN_SOURCE_WORDS):
+        return True
+    if any(word in context for word in SCREEN_CONTEXT_WORDS):
+        if speaker and any(word in context for word in ("手机", "短信", "消息", "通知", "电量")):
+            return True
+    return False
+
+
+def normalize_display_texts(texts: list[DisplayText], context: str = "") -> list[DisplayText]:
+    normalized: list[DisplayText] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    for item in texts:
+        embedded_speaker, text = split_embedded_speaker(item.text)
+        speaker = clean_display_text_value(item.speaker) or embedded_speaker
+        placement_hint = clean_display_text_value(item.placement_hint) or "对话气泡"
+        text_type = item.text_type
+
+        if display_source_is_screen(speaker, placement_hint, text, context):
+            if text_looks_like_sfx(text):
+                text_type = "sfx"
+                placement_hint = "屏幕音效字"
+            elif any(word in f"{speaker}{placement_hint}{context}" for word in ("手机", "短信", "消息", "通知", "电量")):
+                text_type = "narration"
+                placement_hint = "手机消息框"
+            else:
+                text_type = "narration"
+                placement_hint = "屏幕文字"
+        elif text_looks_like_sfx(text) and not speaker:
+            text_type = "sfx"
+            placement_hint = "音效字"
+
+        text = compact_display_text(text, text_type, placement_hint)
+        key = (text_type, speaker, text, placement_hint)
+        if key in seen:
+            continue
+        seen.add(key)
+        normalized.append(
+            DisplayText(
+                text=text,
+                text_type=text_type,
+                speaker=speaker,
+                placement_hint=placement_hint,
+            )
+        )
     return normalized
 
 
 def extract_display_text(sentence: str) -> list[DisplayText]:
     texts: list[DisplayText] = []
+    screen_bracket_pattern = (
+        r"(广告屏|广告牌|屏幕|手机|短信|消息|通知|系统|广播|招牌|公告|显示屏)"
+        r"(?:上|里|中)?(?:显示|写着|弹出|出现|提示)?[：:][【\[]([^】\]\n]+)[】\]]"
+    )
+    screen_plain_pattern = (
+        r"(广告屏|广告牌|屏幕|手机|短信|消息|通知|系统|广播|招牌|公告|显示屏)"
+        r"(?:上|里|中)?(?:显示|写着|弹出|出现|提示)?[：:][“\"]?([^。！？!?；;\n”\"]+[。！？!?；;]?)"
+    )
+    for speaker, speech in re.findall(screen_bracket_pattern, sentence):
+        texts.append(
+            DisplayText(
+                text=speech.strip(),
+                text_type="narration",
+                speaker=speaker,
+                placement_hint="屏幕文字",
+            )
+        )
+    plain_source = re.sub(screen_bracket_pattern, "", sentence)
+    for speaker, speech in re.findall(screen_plain_pattern, plain_source):
+        if any(clean_display_text_value(item.text) == clean_display_text_value(speech) for item in texts):
+            continue
+        texts.append(
+            DisplayText(
+                text=speech.strip(),
+                text_type="narration",
+                speaker=speaker,
+                placement_hint="屏幕文字",
+            )
+        )
     for speaker, speech in re.findall(r"([\u4e00-\u9fff]{2,4})(?:说|问|喊)?[：:][“\"]?([^”\"\n]+)", sentence):
+        if any(word in speaker for word in SCREEN_SOURCE_WORDS + SCREEN_CONTEXT_WORDS + ("弹出", "显示")):
+            continue
+        if any(clean_display_text_value(item.text) == clean_display_text_value(speech) for item in texts):
+            continue
         normalized_speaker = normalize_character_name(speaker)
         texts.append(
             DisplayText(
@@ -522,7 +785,162 @@ def extract_display_text(sentence: str) -> list[DisplayText]:
             )
     for sfx in re.findall(r"(砰|轰|啪|咔哒|哗啦)", sentence):
         texts.append(DisplayText(text=sfx, text_type="sfx", placement_hint="音效字"))
-    return texts[:3]
+    return normalize_display_texts(texts, sentence)[:3]
+
+
+def infer_display_texts(sentence: str, panel_type: str = "") -> list[DisplayText]:
+    texts = extract_display_text(sentence)
+    if texts:
+        return normalize_display_texts(texts, sentence)
+    if not sentence.strip():
+        return []
+    narration = clean_display_text_value(sentence)
+    if not narration:
+        return []
+    return normalize_display_texts([
+        DisplayText(
+            text=narration,
+            text_type="narration",
+            speaker="",
+            placement_hint="旁白框",
+        )
+    ], sentence)
+
+
+def unique_names(names: list[str]) -> list[str]:
+    deduped: list[str] = []
+    for name in names:
+        if name and name not in deduped:
+            deduped.append(name)
+    return deduped
+
+
+def names_in_context(text: str, known_names: list[str]) -> list[str]:
+    found: list[tuple[int, str]] = []
+    for name in known_names:
+        index = text.find(name)
+        if index >= 0:
+            found.append((index, name))
+    return [name for _, name in sorted(found, key=lambda item: item[0])]
+
+
+def scene_core_names(scene_text: str, known_names: list[str], limit: int = 4) -> list[str]:
+    names = names_in_context(scene_text, known_names)
+    return unique_names(names)[:limit]
+
+
+def speaker_names(display_texts: list[DisplayText], known_names: list[str]) -> list[str]:
+    names = []
+    for item in display_texts:
+        if item.speaker and item.speaker in known_names:
+            names.append(item.speaker)
+    return unique_names(names)
+
+
+def should_expand_to_scene_cast(sentence: str, panel_type: str, display_texts: list[DisplayText]) -> bool:
+    interaction_words = ("说", "问", "喊", "看着", "盯着", "递", "接过", "抱", "拉", "推", "扶", "对视", "回头")
+    if any(item.text_type in {"dialogue", "monologue"} for item in display_texts):
+        return True
+    if panel_type in {"对白推进", "动作推进"} and any(word in sentence for word in interaction_words):
+        return True
+    return False
+
+
+def display_texts_are_screen_only(display_texts: list[DisplayText], context: str) -> bool:
+    if not display_texts:
+        return False
+    if any(item.text_type in {"dialogue", "monologue"} and not display_source_is_screen(item.speaker, item.placement_hint, item.text, context) for item in display_texts):
+        return False
+    source = context + "".join(f"{item.speaker}{item.placement_hint}{item.text}" for item in display_texts)
+    return any(word in source for word in SCREEN_SOURCE_WORDS + SCREEN_CONTEXT_WORDS)
+
+
+def infer_visible_characters(
+    sentence: str,
+    scene_text: str,
+    known_names: list[str],
+    display_texts: list[DisplayText],
+    panel_type: str,
+    requested_names: list[str] | None = None,
+) -> list[str]:
+    explicit = names_in_context(sentence, known_names)
+    requested = [name for name in requested_names or [] if name in known_names]
+    speakers = speaker_names(display_texts, known_names)
+    scene_names = scene_core_names(scene_text, known_names)
+    visible = unique_names(speakers + requested + explicit)
+
+    if not visible and display_texts_are_screen_only(display_texts, sentence):
+        return []
+
+    if should_expand_to_scene_cast(sentence, panel_type, display_texts):
+        visible = unique_names(visible + scene_names[:3])
+
+    if not visible and panel_type != "环境交代":
+        visible = scene_names[:2]
+    if not visible and known_names and panel_type != "环境交代":
+        visible = known_names[:1]
+    return visible[:4]
+
+
+def apply_default_dialogue_speakers(display_texts: list[DisplayText], visible_characters: list[str]) -> list[DisplayText]:
+    if not visible_characters:
+        return display_texts
+    for item in display_texts:
+        if item.text_type in {"dialogue", "monologue"} and not item.speaker:
+            item.speaker = visible_characters[0]
+    return display_texts
+
+
+def required_people_prompt(visible_characters: list[str]) -> str:
+    if not visible_characters:
+        return "画面人物：本格不要求出现主要角色，允许环境空镜。"
+    if len(visible_characters) == 1:
+        return f"画面必须出现人物：{visible_characters[0]}；如果剧情没有其他人在场，可以使用单人构图。"
+    return (
+        f"画面必须同时出现 {len(visible_characters)} 个可识别人物：{'、'.join(visible_characters)}；"
+        "不要漏掉任何一个，不要把多人画成单人，不要新增未列出的主要人物。"
+    )
+
+
+def refine_shot_type(
+    sentence: str,
+    panel_type: str,
+    visible_characters: list[str],
+    current_shot_type: str = "",
+) -> str:
+    text = re.sub(r"\s+", "", sentence)
+    current = current_shot_type.strip()
+    if any(word in text for word in PROP_CLOSEUP_WORDS):
+        if any(word in text for word in ("怀表", "指针", "手机", "电量", "门把", "钥匙", "信", "字条", "照片")):
+            return "道具特写"
+        return "屏幕特写"
+
+    dialogue_like = panel_type == "对白推进" or any(mark in sentence for mark in ("“", "”", "\"", "：", ":"))
+    if dialogue_like:
+        return "双人中景" if len(visible_characters) >= 2 else "人物近景"
+    if panel_type == "情绪反应":
+        return "人物近景"
+    if panel_type == "动作推进":
+        return "动态中景" if len(visible_characters) <= 1 else "中远景动作镜头"
+    if panel_type in {"环境交代", "建立镜头"} or any(word in text for word in ENVIRONMENT_WORDS):
+        return "远景建立镜头"
+    if current and current not in {"中景", "近景", "远景", "动态镜头"}:
+        return current
+    return current or "中景"
+
+
+def camera_instruction_prompt(panel_type: str, shot_type: str, visible_characters: list[str]) -> str:
+    if "特写" in shot_type:
+        return f"镜头景别：{shot_type}，聚焦关键道具/手部/屏幕信息，人物可只出现局部，但不要丢失剧情主体。"
+    if "远景" in shot_type:
+        return f"镜头景别：{shot_type}，优先交代地点、天气、灯光和人物所在位置，人物可以小但空间关系要清楚。"
+    if "双人" in shot_type or len(visible_characters) >= 2:
+        return f"镜头景别：{shot_type}，使用双人构图或过肩构图，确保{'、'.join(visible_characters)}都在画面内。"
+    if "近景" in shot_type:
+        return f"镜头景别：{shot_type}，突出角色表情、手部动作和情绪反应。"
+    if "动作" in shot_type or panel_type == "动作推进":
+        return f"镜头景别：{shot_type}，保留动作路径和环境参照，不要裁掉关键动作。"
+    return f"镜头景别：{shot_type}，构图服务当前分镜剧情。"
 
 
 def select_panel_sentences(sentences: list[str], limit: int = 8) -> list[str]:
@@ -594,11 +1012,23 @@ def build_panels(
         for sentence in select_panel_sentences(sentences):
             panel_index = len(panels) + 1
             panel_type, shot_type = classify_panel(sentence)
-            visible_characters = [name for name in known_names if name in sentence] or known_names[:1]
+            display_texts = infer_display_texts(sentence, panel_type)
+            visible_characters = infer_visible_characters(
+                sentence,
+                scene.scene_text,
+                known_names,
+                display_texts,
+                panel_type,
+            )
+            if display_texts_are_screen_only(display_texts, sentence) and not names_in_context(sentence, known_names):
+                visible_characters = []
+            display_texts = apply_default_dialogue_speakers(display_texts, visible_characters)
+            shot_type = refine_shot_type(sentence, panel_type, visible_characters, shot_type)
             location = next((loc.name for loc in locations if loc.name in sentence), default_location)
             prompt = (
-                f"{style}，{shot_type}，{panel_type}，画面表现：{short_text(sentence, 72)}；"
-                f"角色：{'、'.join(visible_characters)}；地点：{location}；保持连续漫画角色与场景一致。"
+                f"{style}，{panel_type}，画面表现：{short_text(sentence, 72)}；"
+                f"{camera_instruction_prompt(panel_type, shot_type, visible_characters)}"
+                f"{required_people_prompt(visible_characters)}地点：{location}；保持连续漫画角色与场景一致。"
             )
             panels.append(
                 PanelUnit(
@@ -608,7 +1038,7 @@ def build_panels(
                     shot_type=shot_type,
                     plot_content=short_text(sentence, 72),
                     original_text=sentence,
-                    display_texts=extract_display_text(sentence),
+                    display_texts=display_texts,
                     characters=visible_characters,
                     location=location,
                     image_prompt=prompt,
@@ -925,9 +1355,9 @@ def call_llm_resolve_text(cleaned_text: str, local_resolved: str, request_id: st
         request_id,
     )
     if not payload:
-        return local_resolved, status, detail
-    resolved = as_text(payload.get("resolved_text"), local_resolved)
-    return resolved or local_resolved, status, detail
+        return cleaned_text, status, f"{detail}；LLM 失败时保留 cleaned_text，避免本地指代替换误伤"
+    resolved = as_text(payload.get("resolved_text"), cleaned_text)
+    return resolved or cleaned_text, status, detail
 
 
 def call_llm_assets(
@@ -1069,10 +1499,15 @@ def call_llm_panels_for_scene(
       "plot_content": "这一格画什么",
       "original_text": "对应原文",
       "display_texts": [
-        {{"text": "必须画进漫画里的对白/旁白/音效", "text_type": "dialogue", "speaker": "说话人", "placement_hint": "对话气泡"}}
+        {{"text": "最终要叠加到漫画里的对白/旁白/音效", "text_type": "dialogue", "speaker": "说话人", "placement_hint": "对话气泡"}}
       ],
+      "character_refs": [
+        {{"character_id": "C001", "state_id": "C001_S001", "name": "角色名", "action": "动作", "expression": "表情"}}
+      ],
+      "location_ref": {{"location_id": "L001", "state_id": "L001_S001", "name": "地点名"}},
       "characters": ["角色名"],
       "location": "地点名",
+      "camera_instruction": "本分镜镜头角度/景别，允许变化但沿用地点布局",
       "image_prompt": "给图片模型的画面提示词"
     }}
   ]
@@ -1080,9 +1515,20 @@ def call_llm_panels_for_scene(
 
 规则：
 - 当前场景生成 2-4 个分镜。
-- display_texts 只放最终画面必须出现的文字，如对白、旁白、音效。
+- display_texts 只放最终成图必须叠加的文字，如对白、旁白、音效。
 - 对白必须进入 display_texts，不要丢失。
-- image_prompt 强调连续漫画、角色一致性、地点一致性、镜头、动作、表情。
+- display_texts 每条必须是短完整句：对白不超过 14 个汉字，旁白不超过 18 个汉字，音效不超过 6 个汉字；不要写省略号，不要把大段环境描写塞进气泡或旁白框。
+- 旁白只保留当前格需要读出的信息，例如把“雨不是很大，却密得像一层透明的纱……”压成“雨不是很大。”；其余天气、灯光、场景细节放进 image_prompt。
+- characters 必须列出本格画面里应该可见的所有人物，不只列说话人；对白/对视/交互镜头通常要同时包含说话人和听话人。
+- character_refs 和 location_ref 必须优先使用“当前场景资产快照”里给出的 ID，不要编造 ID。
+- character_refs 要覆盖 characters 中已有资产 ID 的人物；多人同框时不要只给一个角色引用。
+- 如果某个路人没有明确资产 ID，可以只写入 characters，不要编造 character_refs。
+- image_prompt 要写清楚本分镜自己的镜头变化，但必须沿用当前场景资产快照里的地点布局和环境状态。
+- image_prompt 必须明确“画面必须出现的人物名单”和人数，强调不要漏人、不要把多人画成单人。
+- image_prompt 强调连续漫画、角色一致性、地点一致性、镜头、动作、表情；不要要求图片模型绘制文字，文字由后端根据 display_texts 叠加。
+- 如果 display_texts 有对白/旁白/音效，image_prompt 只写“为后期气泡/旁白/音效预留干净空白区域”，不要让图片模型直接画字。
+- 景别规则：开场/地点交代用远景建立镜头；人物互动/对白用双人中景或过肩中景；情绪反应用人物近景；怀表、手机、电量、指针、门把、广告屏等线索用特写；动作突变用动态中景或中远景。
+- 广告屏、手机消息、电量、屏幕提示、招牌文字不是人物对白，不要写成对话气泡；display_texts 里应使用 placement_hint="屏幕文字"、"手机消息框" 或 "屏幕音效字"。
 - 不要输出 scene_id/panel_id，后端会补。
 
 风格：{style}
@@ -1115,6 +1561,7 @@ def call_llm_panels_for_scene(
         locations,
         style,
         max_panels=4,
+        snapshot=snapshot,
     )
     for panel in panels:
         panel.scene_id = scene.scene_id
@@ -1140,12 +1587,13 @@ def as_string_list(value: Any) -> list[str]:
 def coerce_characters(value: Any, resolved_text: str) -> list[CharacterAsset]:
     characters: list[CharacterAsset] = []
     if isinstance(value, list):
-        for index, item in enumerate(value[:8], start=1):
+        for item in value[:8]:
             if not isinstance(item, dict):
                 continue
-            name = as_text(item.get("name"))
-            if not name:
+            name = normalize_character_name(as_text(item.get("name")))
+            if not name or any(word in name for word in LOCATION_WORDS + INVALID_CHARACTER_NAME_PARTS):
                 continue
+            index = len(characters) + 1
             characters.append(
                 CharacterAsset(
                     character_id=f"C{index:03d}",
@@ -1195,27 +1643,30 @@ def coerce_scenes(value: Any, resolved_text: str, max_scenes: int = 8) -> list[S
     return scenes or split_scenes(resolved_text)
 
 
-def coerce_display_texts(value: Any) -> list[DisplayText]:
+def coerce_display_texts(value: Any, context: str = "") -> list[DisplayText]:
     texts: list[DisplayText] = []
     if isinstance(value, list):
         for item in value[:4]:
             if not isinstance(item, dict):
                 continue
-            text = as_text(item.get("text"))
+            text = clean_display_text_value(as_text(item.get("text")))
             if not text:
                 continue
+            embedded_speaker, text = split_embedded_speaker(text)
             text_type = as_text(item.get("text_type"), "dialogue")
             if text_type not in TEXT_TYPES:
                 text_type = "dialogue"
+            speaker = clean_display_text_value(as_text(item.get("speaker"))) or embedded_speaker
+            placement_hint = clean_display_text_value(as_text(item.get("placement_hint"), "对话气泡"))
             texts.append(
                 DisplayText(
                     text=text,
                     text_type=text_type,  # type: ignore[arg-type]
-                    speaker=as_text(item.get("speaker")),
-                    placement_hint=as_text(item.get("placement_hint"), "对话气泡"),
+                    speaker=speaker,
+                    placement_hint=placement_hint,
                 )
             )
-    return texts
+    return normalize_display_texts(texts, context)
 
 
 def scene_id_for_panel(item: dict[str, Any], index: int, scenes: list[SceneUnit]) -> str:
@@ -1235,6 +1686,57 @@ def scene_id_for_panel(item: dict[str, Any], index: int, scenes: list[SceneUnit]
     return scenes[min(index - 1, len(scenes) - 1)].scene_id
 
 
+def coerce_character_refs(value: Any, snapshot: SceneAssetSnapshot | None, plot_content: str) -> list[CharacterRef]:
+    if not snapshot or not isinstance(value, list):
+        return []
+
+    by_state_id = {state.state_id: state for state in snapshot.character_states}
+    by_character_id = {state.character_id: state for state in snapshot.character_states}
+    by_name = {state.name: state for state in snapshot.character_states}
+    refs: list[CharacterRef] = []
+    used_state_ids: set[str] = set()
+
+    for item in value[:4]:
+        if not isinstance(item, dict):
+            continue
+        state_id = as_text(item.get("state_id"))
+        character_id = as_text(item.get("character_id"))
+        name = as_text(item.get("name"))
+        state = by_state_id.get(state_id) or by_character_id.get(character_id) or by_name.get(name)
+        if not state or state.state_id in used_state_ids:
+            continue
+        refs.append(
+            CharacterRef(
+                character_id=state.character_id,
+                state_id=state.state_id,
+                name=state.name,
+                reference_image=state.reference_image,
+                action=as_text(item.get("action"), short_text(plot_content, 28)),
+                expression=as_text(item.get("expression"), "依据画面情绪生成"),
+            )
+        )
+        used_state_ids.add(state.state_id)
+    return refs
+
+
+def coerce_location_ref(value: Any, snapshot: SceneAssetSnapshot | None) -> LocationRef | None:
+    if not snapshot or not snapshot.location_state or not isinstance(value, dict):
+        return None
+
+    state = snapshot.location_state
+    location_id = as_text(value.get("location_id"))
+    state_id = as_text(value.get("state_id"))
+    name = as_text(value.get("name"))
+    if state_id != state.state_id and location_id != state.location_id and name != state.name:
+        return None
+    return LocationRef(
+        location_id=state.location_id,
+        state_id=state.state_id,
+        name=state.name,
+        reference_image=state.reference_image,
+    )
+
+
 def coerce_panels(
     value: Any,
     scenes: list[SceneUnit],
@@ -1242,10 +1744,12 @@ def coerce_panels(
     locations: list[LocationAsset],
     style: str,
     max_panels: int = 24,
+    snapshot: SceneAssetSnapshot | None = None,
 ) -> list[PanelUnit]:
     panels: list[PanelUnit] = []
     known_names = [character.name for character in characters]
     default_location = locations[0].name if locations else "未明确地点"
+    fallback_scene_text = scenes[0].scene_text if scenes else ""
 
     if isinstance(value, list):
         for index, item in enumerate(value[:max_panels], start=1):
@@ -1255,32 +1759,55 @@ def coerce_panels(
             if not original_text:
                 continue
             plot_content = as_text(item.get("plot_content"), short_text(original_text, 72))
+            scene_id = scene_id_for_panel(item, index, scenes)
+            scene_text = next((scene.scene_text for scene in scenes if scene.scene_id == scene_id), fallback_scene_text)
+            character_refs = coerce_character_refs(item.get("character_refs"), snapshot, plot_content)
+            location_ref = coerce_location_ref(item.get("location_ref"), snapshot)
             panel_type = as_text(item.get("panel_type"), "剧情推进")
             shot_type = as_text(item.get("shot_type"), "中景")
-            visible_characters = as_string_list(item.get("characters"))
-            if not visible_characters:
-                visible_characters = [name for name in known_names if name in original_text] or known_names[:1]
-            location = as_text(item.get("location"), default_location)
+            text_context = f"{original_text}{plot_content}{as_text(item.get('image_prompt'))}"
+            display_texts = coerce_display_texts(item.get("display_texts"), text_context) or infer_display_texts(original_text, panel_type)
+            requested_characters = as_string_list(item.get("characters")) or [ref.name for ref in character_refs]
+            visible_characters = infer_visible_characters(
+                text_context,
+                scene_text,
+                known_names,
+                display_texts,
+                panel_type,
+                requested_characters,
+            )
+            if display_texts_are_screen_only(display_texts, text_context) and not names_in_context(text_context, known_names):
+                visible_characters = []
+            display_texts = apply_default_dialogue_speakers(display_texts, visible_characters)
+            shot_type = refine_shot_type(text_context, panel_type, visible_characters, shot_type)
+            location = as_text(item.get("location"), location_ref.name if location_ref else default_location)
             image_prompt = as_text(
                 item.get("image_prompt"),
                 (
-                    f"{style}，{shot_type}，{panel_type}，画面表现：{short_text(original_text, 72)}；"
-                    f"角色：{'、'.join(visible_characters)}；地点：{location}；保持连续漫画角色与场景一致。"
+                    f"{style}，{panel_type}，画面表现：{short_text(original_text, 72)}；"
+                    f"{camera_instruction_prompt(panel_type, shot_type, visible_characters)}"
+                    f"{required_people_prompt(visible_characters)}地点：{location}；保持连续漫画角色与场景一致。"
                 ),
+            )
+            image_prompt = (
+                f"{camera_instruction_prompt(panel_type, shot_type, visible_characters)}"
+                f"{required_people_prompt(visible_characters)}{image_prompt}"
             )
             panels.append(
                 PanelUnit(
                     panel_id=f"P{index:03d}",
-                    scene_id=scene_id_for_panel(item, index, scenes),
+                    scene_id=scene_id,
                     panel_type=panel_type,
                     shot_type=shot_type,
                     plot_content=plot_content,
                     original_text=original_text,
-                    display_texts=coerce_display_texts(item.get("display_texts")) or extract_display_text(original_text),
+                    display_texts=display_texts,
                     characters=visible_characters,
                     location=location,
                     image_prompt=image_prompt,
                     image_url=svg_data_url(index, original_text, style, panel_type, shot_type),
+                    character_refs=character_refs,
+                    location_ref=location_ref,
                 )
             )
 
@@ -1406,6 +1933,7 @@ def apply_generated_images(
             openai_post_json,
             characters,
             locations,
+            snapshots,
             panel,
             style,
             request_id,

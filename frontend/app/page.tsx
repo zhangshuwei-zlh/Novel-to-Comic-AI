@@ -19,7 +19,7 @@ import {
   WandSparkles
 } from "lucide-react";
 import { App as AntdAppHook } from "antd";
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 
 type PipelineStep = {
   key: string;
@@ -239,6 +239,22 @@ function historyMeta(item: ResultSummary) {
   return `${item.generated_count}/${item.panel_count} 张已生成${failedPart}`;
 }
 
+function historySortTime(item: ResultSummary) {
+  const timestamp = Date.parse(item.generated_at);
+  return Number.isFinite(timestamp) ? timestamp : 0;
+}
+
+function mergeHistoryItem(current: ResultSummary[], nextItem: ResultSummary) {
+  const byRequestId = new Map<string, ResultSummary>();
+  for (const item of current) {
+    byRequestId.set(item.request_id, item);
+  }
+  byRequestId.set(nextItem.request_id, nextItem);
+  return [...byRequestId.values()]
+    .sort((left, right) => historySortTime(right) - historySortTime(left))
+    .slice(0, 30);
+}
+
 function mediaUrl(url: string) {
   if (url.startsWith("/api/")) {
     return `${apiBase}${url}`;
@@ -261,17 +277,29 @@ export default function Home() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [resultHistory, setResultHistory] = useState<ResultSummary[]>([]);
   const [openHistoryMenuId, setOpenHistoryMenuId] = useState("");
+  const [selectedRequestId, setSelectedRequestId] = useState("");
+  const [openingHistoryRequestId, setOpeningHistoryRequestId] = useState("");
+  const historyOpenTokenRef = useRef(0);
 
   const latestResult = useMemo(() => {
     const found = [...messages].reverse().find((message) => message.role === "assistant");
     return found?.role === "assistant" ? found.result : null;
   }, [messages]);
 
+  const selectedResult = useMemo(() => {
+    if (!selectedRequestId) {
+      return latestResult;
+    }
+    const found = [...messages]
+      .reverse()
+      .find((message) => message.role === "assistant" && message.result.request_id === selectedRequestId);
+    return found?.role === "assistant" ? found.result : null;
+  }, [messages, selectedRequestId, latestResult]);
+
   function upsertAssistantResult(result: GenerateResponse) {
     setResultHistory((current) => {
       const nextSummary = resultToSummary(result);
-      const withoutCurrent = current.filter((item) => item.request_id !== result.request_id);
-      return [nextSummary, ...withoutCurrent].slice(0, 30);
+      return mergeHistoryItem(current, nextSummary);
     });
     setMessages((current) => {
       const existingIndex = current.findIndex(
@@ -292,6 +320,12 @@ export default function Home() {
   }
 
   async function openSavedResult(requestId: string) {
+    const openToken = historyOpenTokenRef.current + 1;
+    historyOpenTokenRef.current = openToken;
+    setSelectedRequestId(requestId);
+    setOpeningHistoryRequestId(requestId);
+    setOpenHistoryMenuId("");
+    setActiveView("comic");
     try {
       const response = await fetch(`${apiBase}/api/result/${requestId}`, {
         cache: "no-store"
@@ -300,10 +334,17 @@ export default function Home() {
         throw new Error(`HTTP ${response.status}`);
       }
       const result = (await response.json()) as GenerateResponse;
+      if (historyOpenTokenRef.current !== openToken) {
+        return;
+      }
       upsertAssistantResult(result);
-      setActiveView("comic");
+      setOpeningHistoryRequestId("");
     } catch {
-      antdMessage.error("历史结果读取失败");
+      if (historyOpenTokenRef.current === openToken) {
+        setSelectedRequestId((current) => (current === requestId ? "" : current));
+        setOpeningHistoryRequestId("");
+        antdMessage.error("历史结果读取失败");
+      }
     }
   }
 
@@ -324,6 +365,12 @@ export default function Home() {
         setIsGenerating(false);
         setProgress(null);
       }
+      if (selectedRequestId === requestId) {
+        setSelectedRequestId("");
+      }
+      if (openingHistoryRequestId === requestId) {
+        setOpeningHistoryRequestId("");
+      }
       setOpenHistoryMenuId("");
       antdMessage.success("历史记录已删除");
     } catch {
@@ -332,11 +379,14 @@ export default function Home() {
   }
 
   function startNewComic() {
+    historyOpenTokenRef.current += 1;
     setMessages([]);
     setInput("");
     setError("");
     setProgress(null);
     setActiveRequestId("");
+    setSelectedRequestId("");
+    setOpeningHistoryRequestId("");
     setIsGenerating(false);
     setOpenHistoryMenuId("");
     setActiveView("comic");
@@ -371,6 +421,7 @@ export default function Home() {
         }
         const result = (await resultResponse.json()) as GenerateResponse;
         upsertAssistantResult(result);
+        setSelectedRequestId((current) => current || result.request_id);
 
         const progressResponse = await fetch(`${apiBase}/api/progress/${latest.request_id}`, {
           cache: "no-store"
@@ -459,7 +510,10 @@ export default function Home() {
     setError("");
     setIsGenerating(true);
     const requestId = crypto.randomUUID();
+    historyOpenTokenRef.current += 1;
     setActiveRequestId(requestId);
+    setSelectedRequestId(requestId);
+    setOpeningHistoryRequestId("");
     setProgress(null);
     setMessages((current) => [
       ...current,
@@ -556,7 +610,7 @@ export default function Home() {
         <div className="mt-2 space-y-1">
           {resultHistory.length ? (
             resultHistory.map((item) => {
-              const active = latestResult?.request_id === item.request_id;
+              const active = (selectedRequestId || selectedResult?.request_id) === item.request_id;
               return (
                 <div
                   key={item.request_id}
@@ -653,9 +707,12 @@ export default function Home() {
           <div className="mx-auto flex min-h-full max-w-6xl flex-col gap-5">
             <div className="flex-1">
               {activeView === "comic" ? (
-                <ComicConversation messages={messages} />
+                <ComicConversation
+                  result={selectedResult}
+                  isLoading={Boolean(openingHistoryRequestId && openingHistoryRequestId === selectedRequestId && !selectedResult)}
+                />
               ) : (
-                <NodeManagementView result={latestResult} promptDraft={promptDraft} setPromptDraft={setPromptDraft} />
+                <NodeManagementView result={selectedResult} promptDraft={promptDraft} setPromptDraft={setPromptDraft} />
               )}
             </div>
 
@@ -704,10 +761,22 @@ export default function Home() {
   );
 }
 
-function ComicConversation({ messages }: { messages: Message[] }) {
-  const latestAssistant = [...messages].reverse().find((message) => message.role === "assistant");
+function ComicConversation({ result, isLoading }: { result: GenerateResponse | null; isLoading: boolean }) {
+  if (isLoading) {
+    return (
+      <section className="rounded-xl border border-line bg-[#fbfaf7] p-5 shadow-soft">
+        <div className="flex items-center gap-2 text-sm font-medium text-[#5b5750]">
+          <Loader2 size={17} className="animate-spin" />
+          正在读取历史漫画
+        </div>
+        <div className="mt-3 rounded-lg border border-dashed border-[#d8d3c8] bg-white px-4 py-8 text-sm text-[#746f66]">
+          历史图片和分镜数据读取完成后会显示在这里。
+        </div>
+      </section>
+    );
+  }
 
-  if (!latestAssistant) {
+  if (!result) {
     return (
       <section className="rounded-xl border border-line bg-[#fbfaf7] p-5 shadow-soft">
         <div className="flex items-center gap-2 text-sm font-medium text-[#5b5750]">
@@ -723,7 +792,7 @@ function ComicConversation({ messages }: { messages: Message[] }) {
 
   return (
     <div className="flex flex-col gap-5">
-      {latestAssistant?.role === "assistant" ? <ComicResult result={latestAssistant.result} /> : null}
+      <ComicResult result={result} />
     </div>
   );
 }

@@ -108,6 +108,8 @@ class SceneLocationState(BaseModel):
     state_id: str
     name: str
     visual_anchor: str
+    layout_anchor: str = ""
+    environment_anchor: str = ""
     time: str = "不明确"
     lighting: str = "不明确"
     weather: str = "不明确"

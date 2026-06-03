@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import base64
+import re
 import shutil
 from pathlib import Path
 from threading import Lock
+from urllib.parse import unquote_to_bytes
+
+import httpx
 
 from .schemas import ComicPage, GenerateResponse, PanelUnit, ResultSummary
 
@@ -13,6 +17,7 @@ RESULTS_DIR = ROOT_DIR / "data" / "results"
 RESULT_ASSETS_DIR = ROOT_DIR / "data" / "result_assets"
 RESULT_ASSETS_ROUTE = "/api/result-assets"
 STORE_LOCK = Lock()
+REMOTE_IMAGE_PATTERN = re.compile(r'href="(https?://[^"]+)"')
 
 
 def safe_request_id(request_id: str) -> str:
@@ -73,12 +78,48 @@ def externalize_data_url(value: str, request_id: str, stem: str) -> str:
         if ";base64" in header:
             data = base64.b64decode(payload)
         else:
-            data = payload.encode("utf-8")
+            data = unquote_to_bytes(payload)
         path.write_bytes(data)
     except Exception:
         return value
 
     return f"{RESULT_ASSETS_ROUTE}/{safe_request_id(request_id)}/{filename}"
+
+
+def remote_image_data_url(url: str) -> str:
+    try:
+        with httpx.Client(trust_env=False, timeout=30, headers={"User-Agent": "curl/8.0"}) as client:
+            response = client.get(url)
+            response.raise_for_status()
+            media_type = response.headers.get("content-type", "image/png").split(";", 1)[0] or "image/png"
+            encoded = base64.b64encode(response.content).decode("ascii")
+            return f"data:{media_type};base64,{encoded}"
+    except (httpx.HTTPStatusError, httpx.RequestError):
+        return url
+
+
+def inline_svg_remote_images(svg_text: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        return f'href="{remote_image_data_url(match.group(1))}"'
+
+    return REMOTE_IMAGE_PATTERN.sub(replace, svg_text)
+
+
+def repair_encoded_svg_assets(request_id: str) -> None:
+    assets_dir = result_assets_path(request_id)
+    if not assets_dir.exists():
+        return
+    for path in assets_dir.glob("*.svg"):
+        try:
+            raw = path.read_bytes()
+            if raw.startswith(b"%3Csvg") or raw.startswith(b"%3csvg"):
+                raw = unquote_to_bytes(raw.decode("utf-8"))
+            text = raw.decode("utf-8")
+            repaired = inline_svg_remote_images(text)
+            if repaired != text or raw != path.read_bytes():
+                path.write_text(repaired, encoding="utf-8")
+        except Exception:
+            continue
 
 
 def externalize_panel_images(panel: PanelUnit, request_id: str, prefix: str) -> None:
@@ -154,6 +195,7 @@ def load_result_from_disk(request_id: str) -> GenerateResponse | None:
     path = result_path(request_id)
     if not path.exists():
         return None
+    repair_encoded_svg_assets(request_id)
     try:
         raw = path.read_text(encoding="utf-8")
         result = GenerateResponse.model_validate_json(raw)

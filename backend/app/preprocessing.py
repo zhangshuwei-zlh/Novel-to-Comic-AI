@@ -21,10 +21,19 @@ ACTION_WORDS = (
     "喊",
     "看",
     "看着",
+    "抱",
+    "抱着",
+    "盯",
+    "盯着",
     "走",
+    "走去",
     "站",
     "坐",
     "来到",
+    "转头",
+    "下意识",
+    "咬",
+    "嘀咕",
     "笑",
     "皱眉",
     "回头",
@@ -51,12 +60,58 @@ LOCATION_WORDS = (
     "森林",
     "宫殿",
     "办公室",
+    "公交站台",
+    "公交站",
+    "便利店",
+    "店里",
+    "收银台",
     "车站",
     "门口",
     "走廊",
 )
 
-INVALID_CHARACTER_NAME_PARTS = ("穿着", "外套", "连衣裙", "校服", "衬衫", "长裙", "西装", "风衣", "斗篷", "睡衣")
+INVALID_CHARACTER_NAME_PARTS = (
+    "穿着",
+    "外套",
+    "连衣裙",
+    "校服",
+    "衬衫",
+    "长裙",
+    "西装",
+    "风衣",
+    "斗篷",
+    "睡衣",
+    "公交",
+    "公交站",
+    "公交站台",
+    "自己",
+    "他",
+    "她",
+    "一个人",
+    "那行字",
+    "四个字",
+    "比外面",
+    "从不",
+    "小声",
+    "售价",
+    "三枚",
+    "微笑",
+    "越",
+    "看见",
+    "发现",
+    "弹出",
+    "消息",
+    "广告屏",
+    "广告牌",
+    "屏幕",
+    "手机",
+    "电量",
+    "系统",
+    "广播",
+    "招牌",
+    "公告",
+    "显示",
+)
 PRONOUN_PATTERN = re.compile(r"那男人|那女人|那人|对方|(?<![其任别])(?:他|她)(?!们|人|方)")
 DIALOGUE_PATTERN = re.compile(r"(“[^”]*”|\"[^\"]*\")")
 SENTENCE_SPLIT_PATTERN = re.compile(r"([^。！？!?；;\n]+[。！？!?；;]?)")
@@ -88,9 +143,14 @@ def clean_text(raw: str) -> str:
 
 def normalize_character_name(name: str) -> str:
     normalized = name.strip(" ：:“”\"")
-    for verb in sorted(SPEECH_VERBS + ACTION_WORDS, key=len, reverse=True):
-        if normalized.endswith(verb):
-            normalized = normalized[: -len(verb)]
+    for _ in range(2):
+        for prefix in ("看见", "发现", "看着", "盯着", "望见", "遇见"):
+            if normalized.startswith(prefix) and len(normalized) > len(prefix) + 1:
+                normalized = normalized[len(prefix) :]
+        for verb in sorted(SPEECH_VERBS + ACTION_WORDS, key=len, reverse=True):
+            if normalized.endswith(verb):
+                normalized = normalized[: -len(verb)]
+        normalized = re.sub(r"(了|越|又|也|还|从不|小声)$", "", normalized)
     return normalized
 
 
