@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
+IMAGE_ENV_PATH = ROOT_DIR / ".env.image"
 DEFAULT_OUTPUT = ROOT_DIR / "tmp" / "image-test.png"
 DEFAULT_HEADERS = {"User-Agent": "curl/8.0"}
 
@@ -71,15 +72,15 @@ def save_image_from_response(data_item: dict[str, Any], output: Path, client: ht
 
 
 def main() -> int:
-    load_dotenv(ROOT_DIR / ".env")
+    load_dotenv(IMAGE_ENV_PATH)
     args = parse_args()
 
-    api_key = env_value("OPENAI_API_KEY", "API_KEY")
+    api_key = env_value("API_KEY")
     if not api_key:
-        print("ERROR: missing OPENAI_API_KEY / API_KEY in .env", file=sys.stderr)
+        print("ERROR: missing API_KEY in .env.image", file=sys.stderr)
         return 2
 
-    base_url = normalize_base_url(env_value("OPENAI_BASE_URL", "BASE_URL", default="https://api.openai.com/v1"))
+    base_url = normalize_base_url(env_value("BASE_URL", default="https://api.openai.com/v1"))
     endpoint = f"{base_url}/images/generations"
     payload = {
         "model": args.model,

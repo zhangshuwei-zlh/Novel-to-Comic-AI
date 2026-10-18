@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
+TEXT_ENV_PATH = ROOT_DIR / ".env.text"
 DEFAULT_HEADERS = {"User-Agent": "curl/8.0"}
 
 
@@ -113,15 +114,15 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
-    load_dotenv(ROOT_DIR / ".env")
+    load_dotenv(TEXT_ENV_PATH)
     args = parse_args()
 
-    api_key = env_value("OPENAI_API_KEY", "API_KEY")
+    api_key = env_value("API_KEY")
     if not api_key:
-        print("ERROR: missing OPENAI_API_KEY / API_KEY in .env", file=sys.stderr, flush=True)
+        print("ERROR: missing API_KEY in .env.text", file=sys.stderr, flush=True)
         return 2
 
-    base_url = normalize_base_url(env_value("OPENAI_BASE_URL", "BASE_URL", default="https://api.openai.com/v1"))
+    base_url = normalize_base_url(env_value("BASE_URL", default="https://api.openai.com/v1"))
     path, payload = make_payload(args.api, args.model, args.prompt)
     endpoint = f"{base_url}/{path}"
 
